@@ -1434,7 +1434,7 @@ func (s *OpenAIGatewayService) prepareOpenAIVideoTurnPayload(
 	if c != nil && c.Request != nil {
 		clientHeaders = c.Request.Header
 	}
-	fpIDs := resolveCodexFingerprintIDsFromRequest(account, clientHeaders)
+	fpIDs := resolveCodexFingerprintIDsFromRequest(c, account, clientHeaders)
 	if fpIDs != nil {
 		_ = applyCodexFingerprintClientMetadata(decoded, fpIDs)
 	}
