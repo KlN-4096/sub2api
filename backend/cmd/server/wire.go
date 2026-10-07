@@ -620,6 +620,7 @@ func provideAppLifecycle(
 				{"OpenAIWSPool", func() error {
 					if openAIGateway != nil {
 						openAIGateway.CloseOpenAIWSPool()
+						return openAIGateway.StopOpenAIRecording(ctx)
 					}
 					return nil
 				}},
