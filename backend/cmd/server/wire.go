@@ -126,6 +126,7 @@ func provideCleanup(
 	claudeCodeVersionSync *service.ClaudeCodeVersionSyncService,
 	proxyExpiry *service.ProxyExpiryService,
 	subscriptionExpiry *service.SubscriptionExpiryService,
+	turnStateHunter *service.OpenAITurnStateHunterService,
 	usageCleanup *service.UsageCleanupService,
 	idempotencyCleanup *service.IdempotencyCleanupService,
 	geminiCachedContent *service.GeminiCachedContentService,
@@ -180,6 +181,7 @@ func provideCleanup(
 		claudeCodeVersionSync,
 		proxyExpiry,
 		subscriptionExpiry,
+		turnStateHunter,
 		usageCleanup,
 		idempotencyCleanup,
 		geminiCachedContent,
@@ -236,6 +238,7 @@ func provideAppLifecycle(
 	claudeCodeVersionSync *service.ClaudeCodeVersionSyncService,
 	proxyExpiry *service.ProxyExpiryService,
 	subscriptionExpiry *service.SubscriptionExpiryService,
+	turnStateHunter *service.OpenAITurnStateHunterService,
 	usageCleanup *service.UsageCleanupService,
 	idempotencyCleanup *service.IdempotencyCleanupService,
 	geminiCachedContent *service.GeminiCachedContentService,
@@ -382,6 +385,10 @@ func provideAppLifecycle(
 			if subscriptionExpiry != nil {
 				subscriptionExpiry.Stop()
 			}
+			return nil
+		}},
+		{"OpenAITurnStateHunterService", func() error {
+			turnStateHunter.Stop()
 			return nil
 		}},
 		{"ScheduledTestRunnerService", func() error {
