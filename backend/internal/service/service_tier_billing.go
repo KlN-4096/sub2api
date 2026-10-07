@@ -68,7 +68,7 @@ func serviceTierCostRank(tier string) (rank int, known bool) {
 // accounts.extra.openai_ignore_default_service_tier_downgrade — retain the
 // final outbound tier while still exposing the observed value.
 func ResolveOpenAIServiceTierBilling(account *Account, requested, observed string) ServiceTierBillingResolution {
-	if account != nil && account.IgnoresOpenAIDefaultServiceTierDowngrade() && codexOAuthResponseTierIsNonAuthoritative(observed) {
+	if account != nil && (account.IgnoresOpenAIDefaultServiceTierDowngrade() || account.IsCPR()) && codexOAuthResponseTierIsNonAuthoritative(observed) {
 		return ServiceTierBillingResolution{
 			Requested: normalizeBillingServiceTier(requested),
 			Observed:  normalizeBillingServiceTier(observed),
