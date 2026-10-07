@@ -272,6 +272,10 @@ func provideAppLifecycle(
 	promptAudit *securityaudit.PromptService,
 	pluginManager *service.PluginManager,
 ) *AppLifecycle {
+	// 仅应用生命周期启动持久反馈；构造服务本身不启动扫描任务。
+	if openAIGateway != nil {
+		openAIGateway.StartGatewayPoolReporter()
+	}
 	type cleanupStep struct {
 		name string
 		fn   func() error
@@ -297,6 +301,10 @@ func provideAppLifecycle(
 	// Background schedulers & queue consumers that should stop as soon as a
 	// retiring worker begins draining (guarded by bgStopOnce so they never run twice).
 	backgroundSteps := []cleanupStep{
+		{"GatewayPoolReporter", func() error {
+			openAIGateway.StopGatewayPoolReporter()
+			return nil
+		}},
 		{"OpenAIQuotaAutoResetService", func() error {
 			if openAIAutoReset != nil {
 				openAIAutoReset.Stop()

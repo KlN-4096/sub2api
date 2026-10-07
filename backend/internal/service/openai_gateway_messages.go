@@ -32,7 +32,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	body []byte,
 	promptCacheKey string,
 	defaultMappedModel string,
-) (*OpenAIForwardResult, error) {
+) (forwarded *OpenAIForwardResult, err error) {
+	// 网关池的 per-request 标记（openai_gwpool.go）：AttachRoute 往 sink 写，这里 publish 到结果上。
+	// 新增一条能打到 chatgpt.com 的转发入口时要照抄这两行。
+	ctx, gwpoolSink := withOpenAIGatewayPoolSink(ctx, c)
+	defer func() { gwpoolSink.publish(forwarded) }()
 	if diagnosticRequestedReasoningEffortFromContext(ctx) == nil {
 		ctx = WithRawRequestedReasoningEffort(ctx, body)
 	}
