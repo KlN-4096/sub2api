@@ -150,6 +150,11 @@
           <Select v-model="filters.upstream_model_mismatch" :options="upstreamModelMismatchOptions" @change="emitChange" />
         </div>
 
+        <div v-if="mode === 'usage'" class="w-full sm:w-auto sm:min-w-[220px]">
+          <label class="input-label">{{ t('admin.usage.turnStateFilter') }}</label>
+          <Select v-model="filters.turn_state" :options="turnStateOptions" @change="emitChange" />
+        </div>
+
         <!-- Error Phase Filter (errors only) -->
         <div v-if="mode === 'errors'" class="w-full sm:w-auto sm:min-w-[180px]">
           <label class="input-label">{{ t('admin.ops.errorLog.type') }}</label>
@@ -278,7 +283,8 @@ const requestTypeOptions = ref<SelectOption[]>([
   { value: 'live', label: t('usage.live') },
   { value: 'stream', label: t('usage.stream') },
   { value: 'sync', label: t('usage.sync') },
-  { value: 'cyber', label: t('usage.cyber') }
+  { value: 'cyber', label: t('usage.cyber') },
+  { value: 'probe', label: t('usage.probe') }
 ])
 
 const compactionOptions = ref<SelectOption[]>([
@@ -328,6 +334,19 @@ const upstreamModelMismatchOptions = ref<SelectOption[]>([
   { value: null, label: t('admin.usage.allUpstreamModelAudit') },
   { value: true, label: t('admin.usage.upstreamModelMismatchOnly') },
   { value: false, label: t('admin.usage.upstreamModelMatchedOnly') }
+])
+
+// Turn-State 筛选:前 3 项看上游新铸的 turn_state,后 5 项看本次出站带了什么。
+const turnStateOptions = ref<SelectOption[]>([
+  { value: null, label: t('admin.usage.turnStateAll') },
+  { value: 'minted', label: t('admin.usage.turnStateMintedOnly') },
+  { value: 'healthy', label: t('admin.usage.turnStateHealthyOnly') },
+  { value: 'suspect', label: t('admin.usage.turnStateSuspectOnly') },
+  { value: 'sent', label: t('admin.usage.turnStateSentOnly') },
+  { value: 'injected', label: t('admin.usage.turnStateInjectedOnly') },
+  { value: 'auto', label: t('admin.usage.turnStateSourceAuto') },
+  { value: 'auto_stale', label: t('admin.usage.turnStateSourceAutoStale') },
+  { value: 'manual', label: t('admin.usage.turnStateSourceManual') }
 ])
 
 const emitChange = () => emit('change')
