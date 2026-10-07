@@ -589,6 +589,9 @@ func provideAppLifecycle(
 	promptAudit *securityaudit.PromptService,
 	pluginManager *service.PluginManager,
 ) *AppLifecycle {
+	if openAIGateway != nil {
+		openAIGateway.StartGatewayPoolReporter()
+	}
 	type cleanupStep struct {
 		name string
 		fn   func() error
@@ -612,6 +615,10 @@ func provideAppLifecycle(
 	}
 
 	backgroundSteps := []cleanupStep{
+		{"GatewayPoolReporter", func() error {
+			openAIGateway.StopGatewayPoolReporter()
+			return nil
+		}},
 		{"OpenAIQuotaAutoResetService", func() error {
 			if openAIAutoReset != nil {
 				openAIAutoReset.Stop()
