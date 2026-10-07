@@ -84,14 +84,15 @@ func newOpenAIWSUnsupportedModelSwitchError(model string) error {
 
 func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
 	return err != nil && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) &&
-		!errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) && !service.IsOpenAIWSSessionPreemptedError(err)
+		!errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) && !service.IsOpenAIWSSessionPreemptedError(err) &&
+		!errors.Is(err, service.ErrOpenAIRawRelayNotAccountFault)
 }
 
 // shouldReportOpenAIHTTPAccountFailure excludes deterministic client request
 // errors and account-neutral rejections so malformed or policy-blocked requests
 // do not inflate healthy accounts' scheduler error rates.
 func shouldReportOpenAIHTTPAccountFailure(c *gin.Context, err error) bool {
-	return err != nil && !shouldSkipOpenAIAccountFailureReport(c, err)
+	return err != nil && !shouldSkipOpenAIAccountFailureReport(c, err) && !errors.Is(err, service.ErrOpenAIRawRelayNotAccountFault)
 }
 
 // openAIWSIngressEndedByClient reports whether a finished ingress WebSocket turn
@@ -925,10 +926,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// 仅实际 openai 平台账号要求 API-key 才支持 HTTP continuation；
 		// pool 请求的 requestPlatform 归一化恒为 openai，不得作为判据
 		// （否则 sticky 命中的 CN/OpenCode 账号会被误排除）。
-		if previousResponseID != "" && account.Platform == service.PlatformOpenAI && !account.IsOpenAIApiKey() {
+		if previousResponseID != "" && account.Platform == service.PlatformOpenAI && !account.IsOpenAIApiKey() && !account.UsesOpenAIRawRelay() {
 			// The public Responses HTTP API supports previous_response_id on API-key
 			// accounts. OAuth/SetupToken upstreams do not, so keep searching instead
 			// of silently deleting continuation state from a mixed account pool.
+			// 原样中继（cpr）把字段原样交给上游，支不支持由上游回答。
 			failedAccountIDs[account.ID] = struct{}{}
 			if selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
@@ -3960,6 +3962,18 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		wsFirstMessage := wsAttemptMessage
+		// 切组/会话失配防护：previous_response_id 未在当前分组命中粘连账号（StickyPreviousHit=false），
+		// 说明该会话链不属于本次调度到的账号，原样转发会触发上游会话链鉴权失败（“鉴权失败，请检查 API Key”）。
+		// 故剥离首包里的 previous_response_id，改用首包内 input 重建上下文；带 function_call_output 的
+		// 工具续链无法重建，保持原样。仅作用于首轮首包，后续 turn 的续链由 WS 转发层既有逻辑处理。
+		// 原样中继账号不剥：续链由上游自己判。
+		if previousResponseID != "" && !scheduleDecision.StickyPreviousHit && previousResponseCanMove && !account.UsesOpenAIRawRelay() {
+			wsFirstMessage = service.RemovePreviousResponseIDFromBody(wsFirstMessage)
+			reqLog.Debug("openai.websocket_previous_response_id_stripped_cross_group",
+				zap.Int64("account_id", account.ID),
+				zap.String("schedule_layer", scheduleDecision.Layer),
+			)
+		}
 
 		// WebSocket 首包可能很大，hash 必须在 hooks 外算成字符串，避免 AfterTurn 闭包保活请求体。
 		requestPayloadHash = service.HashUsageRequestPayload(wsFirstMessage)
@@ -4342,6 +4356,11 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 		service.SetOpsUpstreamError(c, status, message, "")
 		h.handleStreamingAwareError(c, status, "invalid_request_error", message, streamStarted)
+		return
+	}
+	if failoverErr.RawRelayResponse {
+		// 原样中继：换号耗尽就把最后一个上游的响应原样交给客户端，等同直连上游。
+		service.WriteOpenAIRawRelayUpstreamResponse(c, failoverErr.StatusCode, failoverErr.ResponseHeaders, failoverErr.ResponseBody)
 		return
 	}
 	applyRateLimitRetryAfter(c, failoverErr, h.cfg)
@@ -4874,6 +4893,10 @@ func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failover
 	message := "upstream websocket proxy failed"
 	closeStatus := coderws.StatusInternalError
 
+	if failoverErr != nil && failoverErr.RawRelayResponse {
+		// 原样中继：把最后一次的上游错误（已是客户端能认的错误帧）原样发出，关闭码照下面映射。
+		service.WriteOpenAIRawRelayWSError(c, conn, failoverErr.ResponseBody)
+	}
 	if failoverErr != nil {
 		if reason := strings.TrimSpace(string(failoverErr.Reason)); reason != "" {
 			errorCode = reason
