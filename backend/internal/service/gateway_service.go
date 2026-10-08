@@ -884,6 +884,7 @@ type UpstreamFailoverError struct {
 	// account over a fresh connection; the reset is not an account failure and
 	// must not trigger sticky-session escape or a schedule-result failure.
 	ConnectionResetBeforeOutput bool
+	GatewayPoolRetry            bool // pre-delivery recovery, bounded by the original request's wait policy
 	SameAccountRetryOnly        bool // allow a bounded same-account retry even when switching accounts is prohibited
 	// StreamReadErrorCode is the stable client code for an upstream stream that
 	// broke before any output. ClientMessage holds the matching sanitized text.

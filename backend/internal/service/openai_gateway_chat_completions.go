@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -442,7 +443,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 	}()
 	for {
-		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+		upstreamCtx, releaseUpstreamCtx := gatewayPoolUpstreamContext(ctx, account)
 		attemptCancel := func() {}
 		if clientStream {
 			upstreamCtx, attemptCancel = context.WithCancel(upstreamCtx)
@@ -810,6 +811,9 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	}
 
 	if finalResponse == nil {
+		if failure := s.gatewayPoolStreamReadFailure(c, account, false, false, requestID, resp.Header, io.ErrUnexpectedEOF); failure != nil {
+			return nil, failure
+		}
 		writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
 		return nil, fmt.Errorf("upstream stream ended without terminal event")
 	}
@@ -944,6 +948,12 @@ func (s *OpenAIGatewayService) newOpenAICompatBufferedReadFailoverError(
 ) error {
 	var readErr *openAICompatBufferedReadError
 	if !errors.As(err, &readErr) || readErr == nil {
+		// The buffered reader reports interval timeouts outside the scanner.
+		if resp != nil {
+			if failure := s.gatewayPoolStreamReadFailure(c, account, false, false, requestID, resp.Header, err); failure != nil {
+				return failure
+			}
+		}
 		return err
 	}
 	var requestContext context.Context
@@ -1211,7 +1221,8 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 					)
 					continue
 				}
-				if !clientOutputStarted && !refusalDetector.ShouldReleaseClientOutput() {
+				if !clientOutputStarted && (!refusalDetector.ShouldReleaseClientOutput() ||
+					(account.UsesGatewayPool() && !openAIStreamDataStartsClientOutput(payload, event.Type))) {
 					pendingSSE = append(pendingSSE, sse)
 					continue
 				}
@@ -1356,6 +1367,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		return resultWithUsage(), newOpenAIUpstreamStreamReadError(err)
 	}
 	missingTerminalErr := func() (*OpenAIForwardResult, error) {
+		if account.UsesGatewayPool() && !clientOutputStarted && !clientDisconnected {
+			return resultWithUsage(), s.newOpenAIStreamFailoverError(c, account, false, requestID, nil,
+				"OpenAI chat stream ended before a terminal event")
+		}
 		return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
@@ -1496,6 +1511,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				zap.String("model", originalModel),
 				zap.Duration("interval", streamInterval),
 			)
+			if retry := s.gatewayPoolStreamReadFailure(c, account, clientOutputStarted, clientDisconnected, requestID, resp.Header, context.DeadlineExceeded); retry != nil {
+				return resultWithUsage(), retry
+			}
 			return resultWithUsage(), fmt.Errorf("stream data interval timeout")
 
 		case <-keepaliveCh:
@@ -1523,12 +1541,15 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 // writeChatCompletionsError writes an error response in OpenAI Chat Completions format.
 func writeChatCompletionsError(c *gin.Context, statusCode int, errType, message string) {
-	// 心跳或部分输出已按 SSE 提交响应头时，错误须以 SSE 帧回传，不能拼接裸 JSON。
-	if gatewaySSEStarted(c) {
-		writeGatewayCCError(c, statusCode, errType, message)
+	committed := StopOpenAICompactSSEKeepaliveCommitted(c)
+	MarkResponseCommitted(c)
+	if committed || gatewaySSEStarted(c) {
+		MarkOpsStreamError(c, errType, message, statusCode)
+		payload, _ := json.Marshal(gin.H{"error": gin.H{"type": errType, "message": message}})
+		_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", payload)
+		c.Writer.Flush()
 		return
 	}
-	MarkResponseCommitted(c)
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"type":    errType,
