@@ -86,6 +86,16 @@ func startOpenAISSEKeepalive(c *gin.Context, interval time.Duration) func() {
 	if c == nil || c.Writer == nil || interval <= 0 {
 		return func() {}
 	}
+	if existing, ok := c.Get(openAICompactSSEKeepaliveKey); ok {
+		if current, valid := existing.(*openAICompactSSEKeepalive); valid {
+			current.mu.Lock()
+			active := !current.stopped
+			current.mu.Unlock()
+			if active {
+				return func() {} // preparation/compact already owns the same response writer
+			}
+		}
+	}
 	originalWriter := c.Writer
 	k := &openAICompactSSEKeepalive{
 		writer:     originalWriter,
@@ -177,20 +187,25 @@ func StopOpenAICompactSSEKeepaliveCommitted(c *gin.Context) bool {
 	if c == nil {
 		return false
 	}
+	nativeCommitted := false
+	if value, ok := c.Get(openAIStreamKeepaliveBytesKey); ok {
+		written, _ := value.(int)
+		nativeCommitted = written > 0
+	}
 	value, ok := c.Get(openAICompactSSEKeepaliveKey)
 	if !ok {
-		return false
+		return nativeCommitted
 	}
 	k, ok := value.(*openAICompactSSEKeepalive)
 	if !ok || k == nil {
-		return false
+		return nativeCommitted
 	}
 	k.mu.Lock()
 	k.markStoppedLocked()
 	// 当前实例未心跳时，前一次尝试（或外层）的心跳器可能已把响应头提交为 200。
 	committed := k.started || k.accounting.load() > 0
 	k.mu.Unlock()
-	return committed
+	return committed || nativeCommitted
 }
 
 // OpenAICompactKeepaliveAdjustedWrittenSize 返回排除 compact 心跳注释字节后
