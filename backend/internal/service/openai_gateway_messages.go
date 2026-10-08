@@ -416,7 +416,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		setOpenAICompatMessagesBridgeContext(c, true)
 	}
 	buildMessagesUpstreamReq := func(payload []byte) (*http.Request, error) {
-		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+		upstreamCtx, releaseUpstreamCtx := gatewayPoolUpstreamContext(ctx, account)
 		var req *http.Request
 		var buildErr error
 		if account.Platform == PlatformGrok {
@@ -689,6 +689,9 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 
 	finalResponse, usage, acc, prior, terminalEventType, terminalRawPayload, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID)
 	if err != nil {
+		if failure := s.gatewayPoolStreamReadFailure(c, account, false, false, requestID, resp.Header, err); failure != nil {
+			return nil, failure
+		}
 		var readErr *openAICompatBufferedReadError
 		if errors.As(err, &readErr) && readErr != nil {
 			return nil, readErr.cause
@@ -697,6 +700,9 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	}
 
 	if finalResponse == nil {
+		if failure := s.gatewayPoolStreamReadFailure(c, account, false, false, requestID, resp.Header, io.ErrUnexpectedEOF); failure != nil {
+			return nil, failure
+		}
 		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
 		return nil, fmt.Errorf("upstream stream ended without terminal event")
 	}
@@ -1140,6 +1146,8 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	firstChunk := true
 	clientDisconnected := false
 	clientOutputStarted := false
+	pending := newDefaultOpenAIFirstOutputStage()
+	defer func() { _ = pending.Close() }()
 	var streamFailoverErr error
 	var streamNonFailoverErr error
 	terminalEventType := ""
@@ -1194,16 +1202,19 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	// Until the first content_block_delta the translated prelude is held, so a
 	// failure before any content reaches the client still fails over and the
 	// next attempt starts a fresh message.
-	var held strings.Builder
 	emit := func(sse string, release bool) error {
 		if !clientOutputStarted && !release {
-			_, _ = held.WriteString(sse)
-			return nil
+			_, err := pending.WriteString(sse)
+			if err != nil {
+				streamNonFailoverErr = err
+			}
+			return err
 		}
 		writeStreamHeaders()
-		if held.Len() > 0 {
-			sse = held.String() + sse
-			held.Reset()
+		if !clientOutputStarted && pending.Buffered() > 0 {
+			if err := pending.CommitTo(c.Writer); err != nil {
+				return err
+			}
 		}
 		if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 			return err
@@ -1214,7 +1225,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	// A failure that does not fail over still shows the client the prelude it
 	// would have seen without holding.
 	releaseHeld := func() {
-		if held.Len() > 0 && !clientDisconnected && emit("", true) == nil {
+		if pending.Buffered() > 0 && !clientDisconnected && emit("", true) == nil {
 			c.Writer.Flush()
 		}
 	}
@@ -1323,7 +1334,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					errMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 				}
 				if !clientDisconnected {
-					if !clientOutputStarted && held.Len() == 0 {
+					if !clientOutputStarted && pending.Buffered() == 0 {
 						writeAnthropicError(c, errStatus, errType, errMsg)
 						clientOutputStarted = true
 					} else if emit(buildAnthropicStreamErrorSSE(errType, errMsg), true) == nil {
@@ -1348,6 +1359,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					continue
 				}
 				if err := emit(sse, isTerminalEvent || evt.Type == "content_block_delta"); err != nil {
+					if streamNonFailoverErr != nil {
+						return true
+					}
 					clientDisconnected = true
 					logger.L().Info("openai messages stream: client disconnected, continuing to drain upstream for billing",
 						zap.String("request_id", requestID),
@@ -1459,6 +1473,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		}
 		if err := scanner.Err(); err != nil {
 			handleScanErr(err)
+			if retry := s.gatewayPoolStreamReadFailure(c, account, clientOutputStarted, clientDisconnected, requestID, resp.Header, err); retry != nil {
+				return resultWithUsage(), retry
+			}
 			releaseHeld()
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
 		}
@@ -1541,6 +1558,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			}
 			if ev.err != nil {
 				handleScanErr(ev.err)
+				if retry := s.gatewayPoolStreamReadFailure(c, account, clientOutputStarted, clientDisconnected, requestID, resp.Header, ev.err); retry != nil {
+					return resultWithUsage(), retry
+				}
 				releaseHeld()
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", ev.err)
 			}
@@ -1570,6 +1590,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				zap.String("model", originalModel),
 				zap.Duration("interval", streamInterval),
 			)
+			if retry := s.gatewayPoolStreamReadFailure(c, account, clientOutputStarted, clientDisconnected, requestID, resp.Header, context.DeadlineExceeded); retry != nil {
+				return resultWithUsage(), retry
+			}
 			releaseHeld()
 			return resultWithUsage(), fmt.Errorf("stream data interval timeout")
 
@@ -1610,8 +1633,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 // body would be unreadable to the client's SSE parser, so the error is written
 // as an SSE error event instead.
 func writeAnthropicError(c *gin.Context, statusCode int, errType, message string) {
+	committed := StopOpenAICompactSSEKeepaliveCommitted(c)
 	MarkResponseCommitted(c)
-	if c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
+	if committed || (c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
 		if _, err := fmt.Fprint(c.Writer, buildAnthropicStreamErrorSSE(errType, message)); err == nil {
 			c.Writer.Flush()
 		}

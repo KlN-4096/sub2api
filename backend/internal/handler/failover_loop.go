@@ -96,7 +96,7 @@ func wsSameAccountRetryAllowed(account *service.Account, failoverErr *service.Up
 	if account == nil || failoverErr == nil {
 		return false
 	}
-	if (failoverErr.StatusCode != http.StatusTooManyRequests || failoverErr.SameAccountRetryDeadline.IsZero()) && !failoverErr.RequestScopedTransient {
+	if !failoverErr.GatewayPoolRetry && (failoverErr.StatusCode != http.StatusTooManyRequests || failoverErr.SameAccountRetryDeadline.IsZero()) && !failoverErr.RequestScopedTransient {
 		return false
 	}
 	return sameAccountRetryAllowed(failoverErr, retryCount, effectiveSameAccountRetryLimit(failoverErr, account))
@@ -108,6 +108,9 @@ func sameAccountRetryAllowed(failoverErr *service.UpstreamFailoverError, retryCo
 	}
 	if !sameAccountRetryDeadlineAllows(failoverErr) {
 		return false
+	}
+	if failoverErr.GatewayPoolRetry {
+		return true // the pool's logical request deadline, not a quota-saving count
 	}
 	// Error-specific caps (Grok capacity/stream-idle) remain hard limits even
 	// when the error also carries a freshly reconstructed deadline.
