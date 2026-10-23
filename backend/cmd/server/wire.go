@@ -123,6 +123,7 @@ func provideCleanup(
 	accountExpiry *service.AccountExpiryService,
 	cnProviderBalanceCheck *service.CNProviderBalanceCheckService,
 	codexVersionSync *service.OpenAICodexVersionSyncService,
+	codexReleases *service.CodexReleaseService,
 	claudeCodeVersionSync *service.ClaudeCodeVersionSyncService,
 	proxyExpiry *service.ProxyExpiryService,
 	subscriptionExpiry *service.SubscriptionExpiryService,
@@ -177,6 +178,7 @@ func provideCleanup(
 		accountExpiry,
 		cnProviderBalanceCheck,
 		codexVersionSync,
+		codexReleases,
 		claudeCodeVersionSync,
 		proxyExpiry,
 		subscriptionExpiry,
@@ -233,6 +235,7 @@ func provideAppLifecycle(
 	accountExpiry *service.AccountExpiryService,
 	cnProviderBalanceCheck *service.CNProviderBalanceCheckService,
 	codexVersionSync *service.OpenAICodexVersionSyncService,
+	codexReleases *service.CodexReleaseService,
 	claudeCodeVersionSync *service.ClaudeCodeVersionSyncService,
 	proxyExpiry *service.ProxyExpiryService,
 	subscriptionExpiry *service.SubscriptionExpiryService,
@@ -371,6 +374,12 @@ func provideAppLifecycle(
 		{"OpenAICodexVersionSyncService", func() error {
 			if codexVersionSync != nil {
 				codexVersionSync.Stop()
+			}
+			return nil
+		}},
+		{"CodexReleaseService", func() error {
+			if codexReleases != nil {
+				codexReleases.Stop()
 			}
 			return nil
 		}},
