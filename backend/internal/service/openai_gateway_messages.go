@@ -448,7 +448,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			// 清除身份头。真正发送前恢复完整 Codex 身份，避免 ChatGPT Codex 上游因缺失
 			// originator/OpenAI-Beta 返回 404（issue #3901）。
 			ensureCodexIdentityHeaders(req.Header)
-			enforceCodexIdentityHeaders(req.Header)
+			s.enforceCodexClientIdentity(c, req.Header, account)
 			applyCodexDeviceWireProfile(c, account, req.Header, false)
 			logger.L().Debug("openai messages: upstream identity restored",
 				zap.Int64("account_id", account.ID),
