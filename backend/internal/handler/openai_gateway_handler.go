@@ -520,13 +520,15 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
 		return
 	}
+	var reasoningPolicyErr error
 	ingressBodyChanged := false
 	if cappedBody, changed, err := applyOpenAIReasoningEffortPolicyForRequestWithFields(
 		c, apiKey, body, reqModel,
 		ingressFields.ReasoningEffort, ingressFields.ReasoningEffortTop, ingressFields.OutputConfigEffort,
 	); err != nil {
-		respondOpenAIReasoningEffortPolicyError(c, err, h.errorResponse)
-		return
+		// The selected account is not known yet. CPR owns effort policy; keep
+		// the rejection for local upstreams without denying CPR requests here.
+		reasoningPolicyErr = err
 	} else if changed {
 		body = cappedBody
 		ingressBodyChanged = true
@@ -897,6 +899,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 			videoSkippedIncompatible = true
 			continue
+		}
+		if reasoningPolicyErr != nil && !account.IsCPR() {
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			respondOpenAIReasoningEffortPolicyError(c, reasoningPolicyErr, h.errorResponse)
+			return
 		}
 		// composite 账号池状态归属守卫：携带 previous_response_id 的池请求必须
 		// 命中状态归属账号（StickyPreviousHit），否则在任何转发之前明确拒绝——
