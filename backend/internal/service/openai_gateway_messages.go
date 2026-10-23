@@ -37,6 +37,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 新增一条能打到 chatgpt.com 的转发入口时要照抄这两行。
 	ctx, gwpoolSink := withOpenAIGatewayPoolSink(ctx, c)
 	defer func() { gwpoolSink.publish(forwarded) }()
+	if account.IsCPR() {
+		beginUpstreamResponseModelObservation(c)
+		return s.forwardOpenAIRawRelay(ctx, c, account, body)
+	}
 	if diagnosticRequestedReasoningEffortFromContext(ctx) == nil {
 		ctx = WithRawRequestedReasoningEffort(ctx, body)
 	}
