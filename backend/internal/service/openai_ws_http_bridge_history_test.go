@@ -50,12 +50,12 @@ func TestResponsesWSBridgeHistoryConcurrentProcessBudget(t *testing.T) {
 }
 
 func TestOpenAIWSHTTPBridgeHistoryOverLimitReconnectsWithFullInput(t *testing.T) {
-	for _, scope := range []string{"connection", "process"} {
+	for _, scope := range []string{"connection", "connection-pool-rest", "process"} {
 		t.Run(scope, func(t *testing.T) {
 			const free = 300
 			firstConnectionHistory := &ResponsesWSBridgeHistory{}
 			switch scope {
-			case "connection":
+			case "connection", "connection-pool-rest":
 				require.True(t, firstConnectionHistory.TryReserve(ResponsesWSBridgeHistoryLimit-free))
 				t.Cleanup(func() { firstConnectionHistory.Release(ResponsesWSBridgeHistoryLimit - free) })
 			case "process":
@@ -112,6 +112,13 @@ func TestOpenAIWSHTTPBridgeHistoryOverLimitReconnectsWithFullInput(t *testing.T)
 				hooks := &OpenAIWSIngressHooks{BridgeHistory: firstConnectionHistory}
 				if r.URL.Path == "/retry" {
 					hooks.BridgeHistory = nil
+				} else if scope == "connection-pool-rest" {
+					hooks.BeforeTurn = func(turn int) error {
+						if turn > 1 {
+							return &UpstreamFailoverError{Reason: OpenAIGatewayPoolReason}
+						}
+						return nil
+					}
 				}
 				err = svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "access-token", firstMessage, hooks)
 				var closeErr *OpenAIWSClientCloseError
@@ -369,7 +376,7 @@ func TestOpenAIWSHTTPBridgeEndOfTurnResizeFailureDropsHistory(t *testing.T) {
 	processBytes := sharedResponsesWSBridgeHistory.bytes.Load()
 
 	heldAtTurn2 := -1
-	hooks := &OpenAIWSIngressHooks{BridgeHistory: conn, BeforeTurn: func(turn int) error {
+	hooks := &OpenAIWSIngressHooks{BridgeHistory: conn, BeforeRequest: func(turn int, _ []byte, _ string) error {
 		if turn == 2 {
 			heldAtTurn2 = conn.bytes - pre
 		}
