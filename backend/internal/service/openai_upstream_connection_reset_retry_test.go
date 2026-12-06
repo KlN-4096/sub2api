@@ -39,9 +39,6 @@ const openAIResetRetryCompletedStream = "event: response.created\n" +
 type openAIResetRetryUpstream struct {
 	responses []*http.Response
 	errors    []error
-	// clearGetBody simulates a one-shot request body: after the first send the
-	// request can no longer be recreated from GetBody.
-	clearGetBody bool
 
 	requests []*http.Request
 	bodies   [][]byte
@@ -57,9 +54,6 @@ func (u *openAIResetRetryUpstream) Do(req *http.Request, _ string, _ int64, _ in
 			_ = req.Body.Close()
 			req.Body = io.NopCloser(bytes.NewReader(body))
 		}
-	}
-	if u.clearGetBody {
-		req.GetBody = nil
 	}
 	if attempt < len(u.errors) && u.errors[attempt] != nil {
 		return nil, u.errors[attempt]
@@ -242,22 +236,12 @@ func TestOpenAIForwardDoesNotRetryConnectionResetOnTimeoutOrCancel(t *testing.T)
 // body 不可重放（GetBody 为空）时放弃重放，返回原错误。
 func TestOpenAIForwardDoesNotRetryConnectionResetWhenBodyIsNotReplayable(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	upstream := &openAIResetRetryUpstream{
-		clearGetBody: true,
-		errors:       []error{syscall.ECONNRESET},
-		responses: []*http.Response{
-			openAIResetRetryStreamResponse("rid-unused", io.NopCloser(strings.NewReader(openAIResetRetryCompletedStream))),
-		},
-	}
-	c, _, body, svc := newOpenAIResetRetryForward(t, upstream, nil)
-
-	_, err := svc.Forward(c.Request.Context(), c, newOpenAIResetRetryAccount(), body)
-
-	require.Error(t, err)
-	var failoverErr *UpstreamFailoverError
-	require.ErrorAs(t, err, &failoverErr)
-	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
-	require.Len(t, upstream.requests, 1, "a body that cannot be recreated must not be replayed")
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	// The transport receives a copy of the request; mutating that copy does
+	// not simulate a one-shot body at the retry boundary.
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", io.NopCloser(strings.NewReader("{}")))
+	require.Nil(t, req.GetBody)
+	require.False(t, openAIUpstreamResetRetryAllowed(c, req, req.Context(), c.Writer.Size(), true))
 }
 
 func TestOpenAIUpstreamConnectionResetClassifier(t *testing.T) {
