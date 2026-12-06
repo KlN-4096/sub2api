@@ -4055,6 +4055,13 @@ func applyRateLimitRetryAfter(c *gin.Context, failoverErr *service.UpstreamFailo
 	if c == nil || failoverErr == nil || failoverErr.IsOpenAICapacityShed() {
 		return
 	}
+	// The pool's locally generated 503 retry hint is not an upstream 5xx hint.
+	if failoverErr.Reason == service.OpenAIGatewayPoolReason && failoverErr.ClientStatusCode == http.StatusServiceUnavailable {
+		if seconds, err := strconv.Atoi(failoverErr.ResponseHeaders.Get("Retry-After")); err == nil && seconds > 0 {
+			c.Header("Retry-After", strconv.Itoa(min(seconds, service.DownstreamRetryAfterMaxSeconds(cfg))))
+		}
+		return
+	}
 	service.SetUpstreamRateLimitRetryAfter(c, failoverErr.StatusCode, failoverErr.ResponseHeaders, failoverErr.ResponseBody, cfg)
 }
 
