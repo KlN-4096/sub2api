@@ -184,7 +184,7 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 		out.NextAccountAction = NextAccountStop
 		out.ClientMessage = msg
 		out.ClientStatusCode = http.StatusServiceUnavailable
-		// 带上 Retry-After：handler 的 copyFailoverRetryAfter 从 ResponseHeaders 里取它。
+		// 带上 Retry-After：handler 从 ResponseHeaders 读取本地池退避提示。
 		// 池子这边的失败都是秒级返回的 503，而 Codex CLI 对 503 立刻重发 ⇒ 不报这个数就是
 		// 一个纯热循环，每一轮还可能再烧几张票（见 gatewayPoolRetryAfter 的现场数据）。
 		if retry := gatewayPoolRetryAfter(err); retry > 0 {
