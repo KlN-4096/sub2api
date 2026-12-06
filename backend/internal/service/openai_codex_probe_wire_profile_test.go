@@ -536,7 +536,7 @@ func TestCodexDeviceWireProfileWSHTTPBridgeTrace(t *testing.T) {
 	payload := []byte(`{"type":"response.create","model":"gpt-5.5","input":"offline"}`)
 	_, err := svc.proxyOpenAIWSHTTPBridgeTurn(
 		context.Background(), c, account, "offline-token", payload, len(payload),
-		"gpt-5.5", "", "", "", "", 1, func([]byte) error { return nil },
+		"gpt-5.5", "", "", "", "", 1, nil, func([]byte) error { return nil },
 	)
 	require.Error(t, err, "the captured transport failure is wrapped as a bridge failover")
 	require.Len(t, up.requests, 1)

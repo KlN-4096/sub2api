@@ -159,7 +159,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 			retire = failuresOnTicket >= gatewayPoolTransientAttemptsPerTicket
 		}
 		retry := classifiedRetry || degraded ||
-			(err != nil && !classifyUpstreamTransportError(err).Persistent && gatewayPoolRetryablePreparationError(err)) ||
+			(err != nil && classifyUpstreamTransportError(err) == upstreamTransportTransient && gatewayPoolRetryablePreparationError(err)) ||
 			(err == nil && resp != nil && gatewayPoolBusinessRetryStatus(resp.StatusCode))
 		if !retry || ctx.Err() != nil || request.GetBody == nil {
 			if guard != nil {

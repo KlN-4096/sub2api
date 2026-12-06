@@ -2468,7 +2468,7 @@ func TestProxyOpenAIWSHTTPBridgeTurn_ReusesIngressFingerprint(t *testing.T) {
 
 		_, err = svc.proxyOpenAIWSHTTPBridgeTurn(
 			context.Background(), c, account, "test-token", payload, len(payload),
-			"gpt-6.1-sol", "", "", "", "", 1, func([]byte) error { return nil },
+			"gpt-6.1-sol", "", "", "", "", 1, nil, func([]byte) error { return nil },
 		)
 		require.NoError(t, err)
 		metadata := gjson.GetBytes(upstream.lastBody, "client_metadata")

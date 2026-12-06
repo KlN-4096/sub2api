@@ -384,7 +384,7 @@ func TestStateEchoSkipsRequestsWithoutAnInjectedPair(t *testing.T) {
 // 判据绝不接进账号熔断：错误包着 gwpool.ErrPool ⇒ 传输错误分类器不把它当代理持久故障。
 // 一次误判（判据有假阳性）不该停掉一个真账号。
 func TestStateEchoErrorIsExemptFromAccountEviction(t *testing.T) {
-	require.False(t, classifyUpstreamTransportError(errOpenAIGatewayPoolRouteDegraded).Persistent)
+	require.Equal(t, upstreamTransportTransient, classifyUpstreamTransportError(errOpenAIGatewayPoolRouteDegraded))
 	require.True(t, errors.Is(errOpenAIGatewayPoolRouteDegraded, gwpool.ErrPool))
 	require.NotContains(t, errOpenAIGatewayPoolRouteDegraded.Error(), gwpoolEchoLiveTicket,
 		"错误文案里不许出现票本体")
