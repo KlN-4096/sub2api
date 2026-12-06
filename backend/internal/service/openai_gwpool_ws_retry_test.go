@@ -129,7 +129,7 @@ func TestGatewayPoolWSRetryLaterTurnPreambleFailureDoesNotCommit(t *testing.T) {
 	payload := []byte(`{"type":"response.create","model":"gpt-6-astra","input":"followup"}`)
 	writes := 0
 	_, err := svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c, account, "offline-token", payload, len(payload),
-		"gpt-6-astra", "", "", "", "", 2, func([]byte) error { writes++; return nil })
+		"gpt-6-astra", "", "", "", "", 2, nil, func([]byte) error { writes++; return nil })
 	var failover *UpstreamFailoverError
 	require.ErrorAs(t, err, &failover)
 	require.Zero(t, writes, "second-turn metadata must stay private until semantic output")
