@@ -631,12 +631,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					return err
 				}
 			}
-			if hooks != nil && hooks.BeforeTurn != nil {
-				if err := hooks.BeforeTurn(turn); err != nil {
-					return gatewayPoolWSTurnRestFailure(err, turn, currentBridgePayload.payloadRaw, currentBridgePayload.previousResponseID,
-						currentBridgePayload.accountIdentitySourceRaw, currentBridgePayload.originalModel, bridgeAccountFailoverInput, bridgeAccountFailoverInputExists)
-				}
-			}
 			if turnState != "" && c != nil && c.Request != nil {
 				c.Request.Header.Set(openAIWSTurnStateHeader, turnState)
 			}
@@ -667,6 +661,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				(toolOutputCoverage.HasFunctionCallOutput && !toolOutputCoverage.ContextCoversAllCallIDs)
 			if needsBridgeReplay && historyLost {
 				return NewResponsesWSBridgeHistoryCloseError()
+			}
+			// Do not build account-failover replay from an evicted history.
+			if hooks != nil && hooks.BeforeTurn != nil {
+				if err := hooks.BeforeTurn(turn); err != nil {
+					return gatewayPoolWSTurnRestFailure(err, turn, bridgePayloadRaw, currentBridgePayload.previousResponseID,
+						currentBridgePayload.accountIdentitySourceRaw, currentBridgePayload.originalModel, bridgeAccountFailoverInput, bridgeAccountFailoverInputExists)
+				}
 			}
 			if !needsBridgeReplay {
 				// A self-contained request replaces the previous replay chain.

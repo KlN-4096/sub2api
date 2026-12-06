@@ -773,10 +773,10 @@ func TestClassifyUpstreamTransportErrorIgnoresGatewayPoolFailures(t *testing.T) 
 		"没有满血槽位": gwpool.ErrNoSlot,
 		"WS 互斥":  ErrGatewayPoolWSIncompatible,
 	} {
-		require.False(t, classifyUpstreamTransportError(err).Persistent, name)
+		require.Equal(t, upstreamTransportTransient, classifyUpstreamTransportError(err), name)
 	}
 	// 真实代理故障仍然按持久故障处理（没被这条豁免带偏）。
-	require.True(t, classifyUpstreamTransportError(errors.New("proxyconnect tcp: dial tcp 10.0.0.1:1080: connect: connection refused")).Persistent)
+	require.Equal(t, upstreamTransportReachability, classifyUpstreamTransportError(errors.New("proxyconnect tcp: dial tcp 10.0.0.1:1080: connect: connection refused")))
 }
 
 // S2：影子行自己不持凭据，池子侧身份必须按母账号算，否则同一个 (账号 × 网关) 单位会被当成
@@ -1377,7 +1377,7 @@ func TestGatewayPoolEnabledWithoutBaseURLFailsClosed(t *testing.T) {
 	err := attachRoute(context.Background(), store, acct, gwpoolTestURL, headers)
 	require.ErrorIs(t, err, gwpool.ErrPool)
 	require.Empty(t, headers.Get("Cookie"), "失败时一个 cookie 都不许写出去")
-	require.False(t, classifyUpstreamTransportError(err).Persistent, "配错不该停调度真账号")
+	require.Equal(t, upstreamTransportTransient, classifyUpstreamTransportError(err), "配错不该停调度真账号")
 
 	acct.Extra[openAIGatewayPoolBaseURLExtraKey] = "://nonsense"
 	_, err = store.poolClient(acct)
@@ -1648,7 +1648,7 @@ func TestGatewayPoolClientErrorIsBilingualAndKeepsMarker(t *testing.T) {
 	require.ErrorIs(t, noSlot, gwpool.ErrPool)
 	require.Contains(t, noSlot.Error(), "网关池当前没有满血槽位")
 	require.Contains(t, noSlot.Error(), "no full-strength slot")
-	require.False(t, classifyUpstreamTransportError(noSlot).Persistent)
+	require.Equal(t, upstreamTransportTransient, classifyUpstreamTransportError(noSlot))
 
 	misconfigured := gatewayPoolClientError(fmt.Errorf("%w: cookie request returned HTTP 401", gwpool.ErrPool))
 	require.ErrorIs(t, misconfigured, gwpool.ErrPool)
