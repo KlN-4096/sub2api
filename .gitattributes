@@ -13,6 +13,9 @@ backend/migrations/*.sql text eol=lf
 
 # Shell 脚本
 *.sh text eol=lf
+tools/klno/*.py text eol=lf
+backend/cmd/server/VERSION text eol=lf
+backend/go.mod text eol=lf
 
 # YAML/YML 配置文件
 *.yaml text eol=lf

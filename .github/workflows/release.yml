@@ -1,9 +1,11 @@
 name: Release
 
 on:
+  # klno tags are published by tools/klno/local.py; never race a local release.
   push:
     tags:
       - 'v*'
+      - '!v*-klno.*'
   workflow_dispatch:
     inputs:
       tag:
