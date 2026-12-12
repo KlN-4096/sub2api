@@ -3347,7 +3347,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		} else {
 			userReleaseFunc, userAcquired, err = h.acquireGatewayPoolWSTurnSlot(ctx, c, account, acquire)
 		}
-)
 		if err != nil {
 			var restFailure *service.UpstreamFailoverError
 			if errors.As(err, &restFailure) {
