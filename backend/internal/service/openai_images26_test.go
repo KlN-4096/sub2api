@@ -355,6 +355,12 @@ func TestGPTImage26UnifiedGenerationsWithImageInputs(t *testing.T) {
 				require.Len(t, gjson.GetBytes(parsed.ModerationBody(), "images").Array(), 4)
 
 				result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+				if !codexDirectImagesEnabled {
+					require.ErrorContains(t, err, "native Images endpoint")
+					require.Nil(t, result)
+					require.Empty(t, upstream.lastBody)
+					return
+				}
 				require.NoError(t, err)
 				require.Equal(t, "/backend-api/codex/images/generations", result.UpstreamEndpoint)
 				require.Len(t, gjson.GetBytes(upstream.lastBody, "images").Array(), 2)
@@ -416,6 +422,12 @@ func TestGPTImage26EditsFallsForwardToUnifiedGenerationsWhenEditsUnavailable(t *
 			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 			require.NoError(t, err)
 			result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+			if !codexDirectImagesEnabled {
+				require.ErrorContains(t, err, "native Images endpoint")
+				require.Nil(t, result)
+				require.Empty(t, paths)
+				return
+			}
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.Equal(t, []string{"/backend-api/codex/images/edits", "/backend-api/codex/images/generations"}, paths)
@@ -442,6 +454,10 @@ func TestGPTImage26EditsFallsForwardToUnifiedGenerationsWhenEditsUnavailable(t *
 		require.NoError(t, err)
 		_, err = svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
 		require.Error(t, err)
+		if !codexDirectImagesEnabled {
+			require.Equal(t, []string{"/backend-api/codex/responses"}, paths)
+			return
+		}
 		require.Equal(t, []string{"/backend-api/codex/images/edits"}, paths)
 	})
 }
