@@ -1,0 +1,158 @@
+"""Offline tests: no Docker, credentials, GitHub or SSH required."""
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import deploy
+import local
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.out = Path(temp.name)
+        self.commit = "a" * 40
+        self.version = "1.2.3-klno.1"
+        self.tag = "v" + self.version
+        self.ref = "refs/tags/" + self.tag
+        self.archive = local.archive_name(self.version)
+        self.m = dict(commit=self.commit, version=self.version, binary_sha256="b" * 64)
+        for name, key in ((self.archive, "archive"), ("deploy.py", "deploy"), ("image.tar", "image")):
+            (self.out / name).write_bytes(name.encode())
+            self.m[key + "_sha256"] = deploy.sha(self.out / name)
+        (self.out / "checksums.txt").write_text(self.m["archive_sha256"] + "  " + self.archive)
+        (self.out / "manifest.json").write_text(json.dumps(self.m))
+        self.draft = dict(id=12, tag_name=self.tag, target_commitish=self.commit, body="notes", draft=True,
+                          prerelease=False, assets=[], html_url="offline")
+
+    def git(self, *args):
+        if args[0] == "tag":
+            return self.tag
+        if args[0] == "cat-file":
+            return "tag"
+        if args[0] == "rev-parse":
+            return self.commit
+        if args[0] == "for-each-ref":
+            return f"Sub2API {self.tag}\n\nnotes"
+        if args[0] == "remote":
+            return "https://github.com/" + local.REPO
+        self.assertEqual(args[0], "ls-remote")
+        return self.commit + "\t" + args[-1]
+
+    def api(self, path, method="GET", data=None, upload=False):
+        if not path:
+            return {"permissions": {"push": True}}
+        if path.startswith("releases?"):
+            return [self.draft]
+        if upload:
+            asset = dict(name=path.split("=")[1], digest="sha256:" + hashlib.sha256(data).hexdigest(),
+                         state="uploaded")
+            self.draft["assets"].append(asset)
+            return asset
+        if method == "PATCH":
+            self.draft.update(data)
+        return self.draft
+
+    def publish(self):
+        with patch.object(local, "github", return_value=self.api), patch.object(local, "git", self.git), \
+                patch.object(local, "run", side_effect=AssertionError("unexpected push")):
+            local.publish(self.out, self.m, "notes", "c" * 40)
+
+    def test_resume_partial_draft_then_verify_published(self):
+        self.api("assets?name=" + self.archive, data=(self.out / self.archive).read_bytes(), upload=True)
+        self.publish()
+        self.publish()
+        self.assertFalse(self.draft["draft"])
+        self.assertEqual([a["name"] for a in self.draft["assets"]], [self.archive, "checksums.txt"])
+
+    def test_conflicting_draft_never_published(self):
+        self.api("assets?name=" + self.archive, data=b"unrelated", upload=True)
+        with self.assertRaisesRegex(RuntimeError, "asset mismatch"):
+            self.publish()
+        self.assertTrue(self.draft["draft"])
+
+    def test_wrong_remote_tag(self):
+        with patch.object(local, "git", side_effect=[f"{self.commit}\t{local.BRANCH}", "wrong"]):
+            with self.assertRaisesRegex(RuntimeError, "wrong remote tag"):
+                local.check_refs(self.commit, self.ref)
+
+    def test_atomic_push_uses_exact_lease(self):
+        old = "c" * 40
+        def git(*args):
+            if args[0] == "tag" or (args[-1] == self.ref and not run.called):
+                return ""
+            if args[-1] == local.BRANCH and not run.called:
+                return old + "\t" + local.BRANCH
+            return self.git(*args)
+
+        with patch.object(local, "github", return_value=self.api), patch.object(local, "git", git), \
+                patch.object(local, "run") as run:
+            local.publish(self.out, self.m, "notes", old)
+            run.assert_called_with("git", "push", "--atomic", f"--force-with-lease={local.BRANCH}:{old}",
+                                   "origin", f"{self.commit}:{local.BRANCH}", f"{self.ref}:{self.ref}")
+
+    def test_wrong_archive_rejected_before_deploy(self):
+        (self.out / self.archive).write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "wrong checksum"):
+            local.validate(self.out, self.commit, self.version)
+
+    def test_build_failure_stops_publication(self):
+        with patch.object(local, "ROOT", self.out), patch.object(local, "source", return_value=(self.commit, self.version)), \
+                patch.object(local, "build", side_effect=RuntimeError("CI failed")), patch.object(local, "publish") as publish, \
+                patch("sys.argv", ["local", "--publish", "--notes", "notes", "--lease", self.commit]):
+            with self.assertRaisesRegex(RuntimeError, "CI failed"):
+                local.main()
+            publish.assert_not_called()
+
+    def test_failed_first_host_stops_second(self):
+        with patch.object(local, "ssh", side_effect=["resume", "", '{"success":false}']) as ssh, \
+                patch.object(local, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "dispatch.log"):
+                local.deploy(self.out, self.m, "e" * 64, local.HOSTS)
+            self.assertEqual({c.args[0] for c in ssh.call_args_list}, {local.HOSTS["lan"]})
+            run.assert_not_called()
+
+    def test_same_release_both_hosts_image_only_on_lan(self):
+        stage = f"/root/release-{self.version}-{self.commit[:9]}.stage.12345678"
+        responses = []
+        for host in local.HOSTS:
+            responses.extend([stage, "", "", json.dumps(dict(self.m, host=host, success=True))])
+        with patch.object(local, "ssh", side_effect=responses), patch.object(local, "run") as run:
+            local.deploy(self.out, self.m, "e" * 64, local.HOSTS)
+            lan, byte = [c.args for c in run.call_args_list]
+            for args in (lan, byte):
+                self.assertIn(str(self.out / self.archive), args)
+            self.assertIn(str(self.out / "image.tar"), lan)
+            self.assertNotIn(str(self.out / "image.tar"), byte)
+
+    def test_migration_compatibility_is_per_file_and_both_hashes(self):
+        before = {"old": "1", "legacy": "x"}
+        manifest = {"migrations": {"old": "2", "new": "3"}, "compatibility": {"old": ["1", "2"]}}
+        self.assertEqual(deploy.pending_migrations(before, manifest), {"new": "3"})
+        for invalid in (["1"], ["2"]):
+            manifest["compatibility"]["old"] = invalid
+            with self.assertRaises(AssertionError):
+                deploy.pending_migrations(before, manifest)
+
+    def test_restart_failure_only_restores_without_migration_risk(self):
+        live = self.out / "live"
+        live.write_bytes(b"new")
+        saved = self.out / "before"
+        saved.write_bytes(b"old")
+        for pending in ({}, {"new": "3"}):
+            with patch.object(deploy, "run", side_effect=[TimeoutError(), ""]), \
+                    patch.object(deploy, "healthy"), patch.object(deploy, "migrations", return_value={}), \
+                    patch.object(deploy, "atomic_write") as restore:
+                with self.assertRaises(TimeoutError):
+                    deploy.activate("byte", 8080, live, saved, {}, pending, "sha")
+                self.assertEqual(restore.called, not pending)
+
+    def test_compose_only_one_match(self):
+        text = "    image: old\n    image: db\n"
+        self.assertEqual(deploy.compose_update(text, "old", "new"), "    image: new\n    image: db\n")
+        with self.assertRaises(AssertionError):
+            deploy.compose_update(text * 2, "old", "new")

@@ -1,9 +1,6 @@
 name: Sync upstream into klno
 
-# 上游 Wei-Shaw/sub2api 发新版标签后，把 klno 分支 rebase 到新标签、跑定向测试、
-# 打 <上游标签>-klno.N 标签并触发 release.yml 出包；同时检查 codex-rs 身份相关源码是否变动。
-# 冲突、测试失败、codex-rs 漂移都只让 run 失败（GitHub 邮件通知），不推送任何东西；fork 未开 issues。
-# 所以漂移检查必须排在推分支/推标签/触发 release 之前——排在后面等于包已经发出去才报错。
+# 仅检查上游重放和定向测试；klno 分支、标签与 Release 由本地发布入口维护。
 # 每次运行还会把默认分支 main 重建成 upstream/main + 本文件：GitHub 的定时 workflow 只从默认
 # 分支触发，main 只是 cron 的宿主，没人同步它就会一直落后（仓库首页那条 "N commits behind"）。
 # GITHUB_TOKEN 没有 workflows 权限：上游这段提交改过 .github/workflows 时推不动 main，只告警，
@@ -21,7 +18,6 @@ on:
 
 permissions:
   contents: write
-  actions: write
 
 env:
   UPSTREAM_REPO: Wei-Shaw/sub2api
@@ -114,22 +110,6 @@ jobs:
             exit 1
           fi
           echo "codex identity sources unchanged between ${CODEX_PINNED_REF} and ${latest}"
-
-      - name: Push rebased branch and tag, trigger release
-        if: steps.up.outputs.latest != steps.up.outputs.base
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          git push --force-with-lease origin "${FORK_BRANCH}"
-          n=1
-          while git ls-remote --exit-code --tags origin "refs/tags/${{ steps.up.outputs.latest }}-klno.${n}" >/dev/null 2>&1; do n=$((n+1)); done
-          tag="${{ steps.up.outputs.latest }}-klno.${n}"
-          git tag -a "$tag" -m "klno build on upstream ${{ steps.up.outputs.latest }}"
-          git push origin "$tag"
-          # GITHUB_TOKEN 推的 tag 不会触发 release.yml，改用 workflow_dispatch；必须显式 --repo，否则 gh 会从 upstream remote 解析成上游仓库（403）
-          gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref "$tag" -f tag="$tag"
-          echo "released $tag"
 
       - name: Resync default branch onto upstream
         # 前面的 drift 告警红了也要跑：main 只是 cron 宿主，同步它不该被告警牵连
