@@ -185,10 +185,16 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	// 原请求 ctx 的候选池 immutable，不把选中账号写回。非池请求恒不生效。
 	poolDenials := newCompositePoolPlatformDenials()
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
-	selectionCtx := c.Request.Context()
 
 	for {
 		if failoverClientGone(c) {
+			return
+		}
+		selectionCtx, selectable := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials)
+		if !selectable {
+			respondCompositePoolAttemptPolicyFailure(c, lastPolicyFailure, func(cc *gin.Context, status int, code, message string) {
+				h.handleStreamingAwareError(cc, status, code, message, streamStarted)
+			})
 			return
 		}
 		reqLog.Debug("openai_chat_completions.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
@@ -288,10 +294,6 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			isPoolAttempt = true
 			if attemptPolicy.Failure.denied() {
 				releaseCompositePoolSelection(selection)
-				// streaming-aware writer：并发排队心跳可能已开始流，终止时不能拼 JSON。
-				streamAwareWrite := func(cc *gin.Context, status int, code, message string) {
-					h.handleStreamingAwareError(cc, status, code, message, streamStarted)
-				}
 				if attemptPolicy.Failure.deniesPlatform() {
 					poolDenials.deny(account.Platform)
 				}
@@ -300,12 +302,6 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				// 提前返回（不 clear），不会把原 sticky 账号当 platform mismatch
 				// 清掉粘性绑定；其它平台成功后按用户目标正常改绑。
 				failedAccountIDs[account.ID] = struct{}{}
-				retryCtx, ok := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials)
-				if !ok {
-					respondCompositePoolAttemptPolicyFailure(c, attemptPolicy.Failure, streamAwareWrite)
-					return
-				}
-				selectionCtx = retryCtx
 				continue
 			}
 		}

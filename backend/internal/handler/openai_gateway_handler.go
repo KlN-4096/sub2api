@@ -762,7 +762,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 原请求 ctx 的候选池 immutable，不把选中账号写回。非池请求恒不生效。
 	poolDenials := newCompositePoolPlatformDenials()
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
-	selectionCtx := c.Request.Context()
 	var (
 		requestPayloadHashComputed bool
 		requestPayloadHashValue    string
@@ -782,7 +781,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if !openAIRequestAllowsFailoverReplay(c) {
 			return
 		}
-		// Select account supporting the requested model
+		// Reapply platform exclusions to the latest retry/rotation scope.
+		selectionCtx, selectable := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials)
+		if !selectable {
+			respondCompositePoolAttemptPolicyFailure(c, lastPolicyFailure, func(cc *gin.Context, status int, code, message string) {
+				h.handleStreamingAwareError(cc, status, code, message, streamStarted)
+			})
+			return
+		}
 		reqLog.Debug("openai.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
 			selectionCtx,
@@ -996,12 +1002,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				// 提前返回（不 clear），不会把原 sticky 账号当 platform mismatch
 				// 清掉粘性绑定；其它平台成功后按用户目标正常改绑。
 				failedAccountIDs[account.ID] = struct{}{}
-				retryCtx, ok := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials)
-				if !ok {
-					respondCompositePoolAttemptPolicyFailure(c, attemptPolicy.Failure, streamAwareWrite)
-					return
-				}
-				selectionCtx = retryCtx
 				continue
 			}
 		}
@@ -1074,7 +1074,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if h.handleForwardRequestBodyMemoryOverload(c, err, streamStarted) {
 			return
 		}
-		if service.GetOpsCyberPolicy(c) != nil {
+		// Pool retries also use this hook to record discarded attempts, independently of cyber policy.
+		if account.UsesGatewayPool() || service.GetOpsCyberPolicy(c) != nil {
 			h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, sessionHashBody, clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, ""), getRequestPayloadHash())
 		}
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
@@ -1623,7 +1624,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	// 原请求 ctx 的候选池 immutable，不把选中账号写回。非池请求恒不生效。
 	poolDenials := newCompositePoolPlatformDenials()
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
-	selectionCtx := c.Request.Context()
 
 	for {
 		if failoverClientGone(c) {
@@ -1632,6 +1632,13 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		currentRoutingModel := routingModel
 		if effectiveMappedModel != "" {
 			currentRoutingModel = effectiveMappedModel
+		}
+		selectionCtx, selectable := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials)
+		if !selectable {
+			respondCompositePoolAttemptPolicyFailure(c, lastPolicyFailure, func(cc *gin.Context, status int, code, message string) {
+				h.anthropicStreamingAwareError(cc, status, code, message, streamStarted)
+			})
+			return
 		}
 		reqLog.Debug("openai_messages.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
@@ -1720,14 +1727,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				// 同时排除该账号：下一轮 masked ctx 下 sticky 层对 excluded 账号
 				// 提前返回（不 clear），不清掉原 sticky 粘性绑定。
 				failedAccountIDs[account.ID] = struct{}{}
-				retryCtx, ok := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials)
-				if !ok {
-					respondCompositePoolAttemptPolicyFailure(c, attemptPolicyMsg.Failure, func(cc *gin.Context, status int, code, message string) {
-						h.anthropicStreamingAwareError(cc, status, code, message, streamStarted)
-					})
-					return
-				}
-				selectionCtx = retryCtx
 				continue
 			}
 		}
@@ -3570,7 +3569,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
 	ctx = wsPricingCtx
 	wsPoolDenials := newCompositePoolPlatformDenials()
-	wsSelectionCtx := ctx
+	var wsLastPolicyFailure compositePoolAttemptPolicyFailure
 
 	for {
 		if ctx.Err() != nil {
@@ -3581,6 +3580,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// input, so it must not be held to the original continuation chain.
 		strictPreviousResponseAffinity := previousResponseID != "" && requestPlatform == service.PlatformOpenAI
 		schedulePreviousResponseCanMove := previousResponseCanMove && !strictPreviousResponseAffinity
+		wsSelectionCtx, selectable := compositePoolSelectionRetryContext(ctx, wsPoolDenials)
+		if !selectable {
+			if wsLastPolicyFailure.QuotaErr != nil {
+				closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
+			} else {
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+			}
+			return
+		}
 		reqLog.Debug("openai.websocket_account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
 			wsSelectionCtx,
@@ -3629,16 +3637,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					wsPoolDenials.deny(account.Platform)
 				}
 				failedAccountIDs[account.ID] = struct{}{}
-				retryCtx, ok := compositePoolSelectionRetryContext(ctx, wsPoolDenials)
-				if !ok {
-					if attemptPolicyWS.Failure.QuotaErr != nil {
-						closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
-					} else {
-						closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
-					}
-					return
-				}
-				wsSelectionCtx = retryCtx
+				wsLastPolicyFailure = attemptPolicyWS.Failure
 				continue
 			}
 		}
