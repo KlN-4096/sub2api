@@ -77,7 +77,7 @@ func gatewayPoolRotationFrom(ctx context.Context) *gatewayPoolRotation {
 func gatewayPoolRotationAccount(account *Account, groupID int64) bool {
 	return account != nil && groupID > 0 && account.IsOpenAIOAuthLike() &&
 		account.UsesGatewayPool() &&
-		openAIStickyAccountMatchesGroup(account, &groupID)
+		account.matchesSchedulingGroup(&groupID)
 }
 
 // Only potentially exhausted candidate sets may be examined further. Even
