@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -1911,37 +1910,34 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if err != nil {
 		return nil, err
 	}
-	upstreamCtx = withOpenAIImagesSelfBuiltRequest(upstreamCtx)
-	upstreamCtx = withOpenAIImagesWireTarget(upstreamCtx, targetURL)
-	// 图片是自建 Responses body：先落设备载体，再允许线协议收口去掉独立安装头。
-	ids := resolveCodexFingerprintIDsFromRequest(c, account, nil)
-	stageCodexFingerprintIDs(c, ids)
-	if codexDeviceWireProfileEnabled(c, account) {
-		responsesBody, _, err = applyCodexFingerprintClientMetadataRaw(responsesBody, ids)
-		if err != nil {
-			return nil, fmt.Errorf("apply image device metadata: %w", err)
-		}
-		stageCodexConvergenceBodyIdentityRaw(c, codexAccountIdentitySource(c, account), responsesBody)
-	}
-	upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, parsed.StickySessionSeed(), false)
-	if err != nil {
-		return nil, err
-	}
-	// 复用 Codex 认证、影子账号及指纹头；仅切换已构造请求的端点和响应协议。
-	upstreamReq.URL, err = url.Parse(targetURL)
-	if err != nil {
-		return nil, err
-	}
-	upstreamReq.Header.Set("Content-Type", "application/json")
-	upstreamReq.Header.Set("Accept", "text/event-stream")
+	var upstreamReq *http.Request
 	if direct {
-		upstreamReq.Header.Del("OpenAI-Beta")
-		if !parsed.Stream {
-			upstreamReq.Header.Set("Accept", "application/json")
+		upstreamReq, err = s.newNativeImageRequest(upstreamCtx, account, token, targetURL, responsesBody, parsed.Stream)
+	} else {
+		upstreamCtx = withOpenAIImagesSelfBuiltRequest(upstreamCtx)
+		upstreamCtx = withOpenAIImagesWireTarget(upstreamCtx, targetURL)
+		// 图片是自建 Responses body：先落设备载体，再允许线协议收口去掉独立安装头。
+		ids := resolveCodexFingerprintIDsFromRequest(c, account, nil)
+		stageCodexFingerprintIDs(c, ids)
+		if codexDeviceWireProfileEnabled(c, account) {
+			responsesBody, _, err = applyCodexFingerprintClientMetadataRaw(responsesBody, ids)
+			if err != nil {
+				return nil, fmt.Errorf("apply image device metadata: %w", err)
+			}
+			stageCodexConvergenceBodyIdentityRaw(c, codexAccountIdentitySource(c, account), responsesBody)
 		}
-	} else if !codexDeviceWireProfileEnabled(c, account) {
-		// 双开账号按真 Codex 客户端收口：真客户端不发 OpenAI-Beta。
-		upstreamReq.Header.Set("OpenAI-Beta", "responses=experimental")
+		upstreamReq, err = s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, parsed.StickySessionSeed(), false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !direct {
+		upstreamReq.Header.Set("Content-Type", "application/json")
+		upstreamReq.Header.Set("Accept", "text/event-stream")
+		if !codexDeviceWireProfileEnabled(c, account) {
+			// 双开账号按真 Codex 客户端收口：真客户端不发 OpenAI-Beta。
+			upstreamReq.Header.Set("OpenAI-Beta", "responses=experimental")
+		}
 	}
 
 	proxyURL := ""
