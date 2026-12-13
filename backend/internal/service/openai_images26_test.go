@@ -313,6 +313,19 @@ func TestGPTImage26BillingWithoutDynamicPricing(t *testing.T) {
 }
 
 func TestGPTImage26UnifiedGenerationsWithImageInputs(t *testing.T) {
+	testImageRoutingModes(t, testGPTImage26UnifiedGenerationsWithImageInputs)
+}
+
+func testImageRoutingModes(t *testing.T, test func(*testing.T)) {
+	for _, enabled := range []string{"false", "true"} {
+		t.Run("direct="+enabled, func(t *testing.T) {
+			t.Setenv("SUB2API_CODEX_DIRECT_IMAGES", enabled)
+			test(t)
+		})
+	}
+}
+
+func testGPTImage26UnifiedGenerationsWithImageInputs(t *testing.T) {
 	for _, model := range []string{"gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6-flare-2026-11-06"} {
 		for _, multipartInput := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/multipart=%t", model, multipartInput), func(t *testing.T) {
@@ -355,7 +368,7 @@ func TestGPTImage26UnifiedGenerationsWithImageInputs(t *testing.T) {
 				require.Len(t, gjson.GetBytes(parsed.ModerationBody(), "images").Array(), 4)
 
 				result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
-				if !codexDirectImagesEnabled {
+				if !codexDirectImagesEnabled() {
 					require.ErrorContains(t, err, "native Images endpoint")
 					require.Nil(t, result)
 					require.Empty(t, upstream.lastBody)
@@ -399,6 +412,10 @@ func TestGPTImage26UnifiedGenerationsWithImageInputs(t *testing.T) {
 }
 
 func TestGPTImage26EditsFallsForwardToUnifiedGenerationsWhenEditsUnavailable(t *testing.T) {
+	testImageRoutingModes(t, testGPTImage26EditsFallsForward)
+}
+
+func testGPTImage26EditsFallsForward(t *testing.T) {
 	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			var paths []string
@@ -422,7 +439,7 @@ func TestGPTImage26EditsFallsForwardToUnifiedGenerationsWhenEditsUnavailable(t *
 			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 			require.NoError(t, err)
 			result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
-			if !codexDirectImagesEnabled {
+			if !codexDirectImagesEnabled() {
 				require.ErrorContains(t, err, "native Images endpoint")
 				require.Nil(t, result)
 				require.Empty(t, paths)
@@ -454,7 +471,7 @@ func TestGPTImage26EditsFallsForwardToUnifiedGenerationsWhenEditsUnavailable(t *
 		require.NoError(t, err)
 		_, err = svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
 		require.Error(t, err)
-		if !codexDirectImagesEnabled {
+		if !codexDirectImagesEnabled() {
 			require.Equal(t, []string{"/backend-api/codex/responses"}, paths)
 			return
 		}

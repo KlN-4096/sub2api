@@ -94,6 +94,7 @@ func TestCodexDeviceWireProfileHTTP(t *testing.T) {
 }
 
 func TestCodexDeviceWireProfileImages(t *testing.T) {
+	t.Setenv("SUB2API_CODEX_DIRECT_IMAGES", "false")
 	for _, enabled := range []bool{false, true} {
 		name := "disabled"
 		if enabled {
@@ -187,13 +188,9 @@ func TestCodexDirectImagesEndpointNotTreatedAsResponses(t *testing.T) {
 	require.Equal(t, "zstd", plain.Header.Get("Content-Encoding"))
 }
 
-// TestCodexDirectImagesDisabled 钉住图片直调端点当前是关闭的。
-// 关闭原因与重开前提见 openai_images_direct.go 的 codexDirectImagesEnabled：
-// 真客户端在该端点不发 client_metadata、只发 x-codex-image-turn-id + originator，
-// 而本仓库会把整套 Responses 身份头与 client_metadata 带过去。默认图片模型
-// gpt-image-2.5-sunburst 就在直调名单里，即默认路径命中。
 func TestCodexDirectImagesDisabled(t *testing.T) {
-	require.False(t, codexDirectImagesEnabled)
+	t.Setenv("SUB2API_CODEX_DIRECT_IMAGES", "")
+	require.False(t, codexDirectImagesEnabled())
 	for _, model := range []string{"gpt-image-1.5", "gpt-image-2",
 		"gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
 		"gpt-image-2.6-flare", "gpt-image-2.6-sunburst", openAIImagesDefaultModel} {

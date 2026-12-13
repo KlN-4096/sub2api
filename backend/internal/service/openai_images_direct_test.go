@@ -269,13 +269,28 @@ func TestCodexDirectImagesAccountTestAndWhitelist(t *testing.T) {
 	}
 }
 
-// requireCodexDirectImages 在图片直调端点被关闭时跳过依赖它的用例。
-// 关闭原因与重开前提见 openai_images_direct.go 的 codexDirectImagesEnabled。
-// 用 Skip 而不是删用例：这些是上游 0.2.5 带来的覆盖，重开时要原样复活，
-// 删掉会在以后每次 rebase 上游时制造冲突。
+// Exercise the production opt-in path without changing other tests.
 func requireCodexDirectImages(t *testing.T) {
 	t.Helper()
-	if !codexDirectImagesEnabled {
-		t.Skip("codexDirectImagesEnabled=false：图片直调端点暂时关闭，图片回落 /responses")
+	t.Setenv("SUB2API_CODEX_DIRECT_IMAGES", "true")
+}
+
+func TestNativeImageRequestIsolation(t *testing.T) {
+	requireCodexDirectImages(t)
+	account := wireProfileTestAccount(true)
+	c, _ := newOpenAIImagesTestContext(t, nil)
+	c.Request.Header.Set("session_id", "private-session")
+	c.Request.Header.Set("x-codex-image-turn-id", "caller-value")
+	svc, up := wireProfileTestService()
+	_, _ = svc.ForwardImages(context.Background(), c, account, nil,
+		&OpenAIImagesRequest{Endpoint: "generations", Model: "gpt-image-2.6-flare", Prompt: "offline"}, "")
+	require.NotNil(t, up.lastReq)
+	require.Equal(t, "/backend-api/codex/images/generations", up.lastReq.URL.Path)
+	require.True(t, strings.HasPrefix(string(up.lastBody), `{"prompt":"offline",`))
+	require.False(t, gjson.GetBytes(up.lastBody, "client_metadata").Exists())
+	require.NotEmpty(t, up.lastReq.Header.Get("X-Codex-Image-Turn-Id"))
+	require.NotEqual(t, "caller-value", up.lastReq.Header.Get("X-Codex-Image-Turn-Id"))
+	for _, name := range []string{"Session_id", "Session-Id", "Conversation_id", "Conversation-Id", "X-Codex-Installation-Id", "X-Codex-Turn-Metadata", "X-Codex-Beta-Features", "X-Codex-Routing-Hint", "OpenAI-Beta", "Content-Encoding"} {
+		require.Empty(t, up.lastReq.Header.Get(name), name)
 	}
 }
