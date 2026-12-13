@@ -1,14 +1,17 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -45,30 +48,48 @@ func isGPTImage26Model(model string) bool {
 	return normalized == "gpt-image-2.6" || strings.HasPrefix(normalized, "gpt-image-2.6-")
 }
 
-// codexDirectImagesEnabled 暂时关闭上游 0.2.5 新引入的图片直调端点。
-//
-// 关闭原因（2026-09-15 部署前核查，证据取自 codex-rs e763730）：
-//   - 真客户端的 ImageGenerationRequest / ImageEditRequest 是普通 serde 结构体
-//     （codex-api/src/images.rs:4-31），无 flatten / 无 extra，wire 上不可能出现
-//     client_metadata；而本仓库在 openai_images_responses.go 对 direct 与非 direct
-//     无差别执行 applyCodexFingerprintClientMetadataRaw，把它塞了进去。
-//   - 真客户端在该端点只额外发 x-codex-image-turn-id + originator
-//     （ext/image-generation/src/backend.rs:113-121）；本仓库经 buildUpstreamRequest
-//     把整套 Responses 身份头（session_id / conversation_id / x-codex-beta-features /
-//     x-codex-routing-hint / chatgpt-account-id）一并带了过去。
-//   - 首键也不同：真客户端是 prompt，本仓库的自建 payload 是 map 字典序的 model。
-//
-// 默认图片模型 gpt-image-2.5-sunburst 就在下面的名单里，即默认路径命中，不是边角
-// 用例。关掉后图片回落 /responses——那正是 0.2.4-klno.8 线上一直在跑的形态，
-// 那条路径上 client_metadata 与身份头都是真客户端会发的东西。
-//
-// 重新打开的前提：direct 时跳过 client_metadata 注入、按 image_request_headers
-// 裁剪请求头、payload 改为 prompt 首键的固定字段序，并各自配上会失败的回归测试。
-const codexDirectImagesEnabled = false
+func codexDirectImagesEnabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("SUB2API_CODEX_DIRECT_IMAGES")), "true")
+}
+
+// Native Images requests use only authentication and image-specific headers.
+func setNativeImageHeaders(req *http.Request, account, credential *Account, stream, forceCLI bool) {
+	identity := resolveCodexOutboundIdentity("")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	req.Header.Set("Originator", identity.originator)
+	req.Header.Set("User-Agent", identity.userAgent)
+	if custom := strings.TrimSpace(account.GetOpenAIUserAgent()); custom != "" && !forceCLI {
+		req.Header.Set("User-Agent", custom)
+	}
+	setOpenAIChatGPTAccountHeaders(req.Header, credential)
+	enforceCodexClientIdentityHeaders(req.Header, account, credential)
+	req.Header.Set("X-Codex-Image-Turn-Id", uuid.NewString())
+}
+
+func (s *OpenAIGatewayService) newNativeImageRequest(ctx context.Context, account *Account, token, target string, body []byte, stream bool) (*http.Request, error) {
+	credential, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI), http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header, err = s.buildOpenAIAuthenticationHeaders(ctx, credential, token)
+	if err != nil {
+		return nil, err
+	}
+	setNativeImageHeaders(req, account, credential, stream, s.cfg != nil && s.cfg.Gateway.ForceCodexCLI)
+	return req, nil
+}
 
 // 显式列出已接入的模型，不把未来模型或未知快照自动送到直调端点。
 func usesCodexDirectImages(model string) bool {
-	if !codexDirectImagesEnabled {
+	if !codexDirectImagesEnabled() {
 		return false
 	}
 	if isGPTImage26Model(model) {
@@ -115,7 +136,6 @@ func buildOpenAIImagesOAuthPayloadForContext(ctx context.Context, parsed *OpenAI
 			prompt = rawPrompt
 		}
 	}
-	payload["prompt"] = prompt
 	for _, field := range []struct {
 		key   string
 		value string
@@ -196,10 +216,18 @@ func buildOpenAIImagesOAuthPayloadForContext(ctx context.Context, parsed *OpenAI
 			payload["markup"] = map[string]string{"image_url": markup}
 		}
 	}
-	body, err := json.Marshal(payload)
+	options, err := json.Marshal(payload)
 	if err != nil {
 		return nil, "", fmt.Errorf("marshal Codex Images request: %w", err)
 	}
+	body, err := json.Marshal(struct {
+		Prompt string `json:"prompt"`
+	}{prompt})
+	if err != nil {
+		return nil, "", err
+	}
+	body[len(body)-1] = ','
+	body = append(body, options[1:]...)
 	return body, strings.TrimSuffix(chatgptCodexURL, "/responses") + endpoint, nil
 }
 
