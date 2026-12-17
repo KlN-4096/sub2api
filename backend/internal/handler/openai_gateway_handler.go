@@ -699,10 +699,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
 	var inflightEstimate service.InflightEstimateRequest
 	if h.billingCacheService != nil && h.billingCacheService.InflightReservationEnabled() {
-		if videoRead {
+		if videoRead && !openaivideo.SingleTurn(c.Request.Context()) {
 			inflightEstimate = videoReadInflightEstimate(reqModel, body)
 		} else {
 			inflightEstimate = tokenInflightEstimate(reqModel, body)
+			if videoRead {
+				inflightEstimate.BodyBytes += openaivideo.AudioBytes(c.Request.Context())
+				inflightEstimate.MaxTokens = 0 // OAuth removes client output limits.
+			}
 		}
 	}
 	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, inflightEstimate)
@@ -824,9 +828,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					return
 				}
 				if videoRead {
-					if sparkModel, unsupported := h.gatewayService.OpenAIVideoReadSparkModelUnsupported(selectionCtx, apiKey, forwardModel); unsupported {
+					if model, unsupported := h.gatewayService.OpenAIMediaModelUnsupported(selectionCtx, apiKey, forwardModel); unsupported {
 						service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
-						h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("model %s does not support video_read", sparkModel), streamStarted)
+						message := fmt.Sprintf("model %s does not support video_read", model)
+						if openaivideo.SingleTurn(selectionCtx) {
+							message = "client video and staged audio require gpt-6.3-astra"
+						}
+						h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", message, streamStarted)
 						return
 					}
 					if h.gatewayService.OpenAIVideoReadLacksCompatibleCredential(selectionCtx, apiKey) {

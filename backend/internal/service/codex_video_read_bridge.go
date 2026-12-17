@@ -220,7 +220,7 @@ func (a *Account) CodexVideoReadBridgeOverride() *bool {
 	return boolOverrideFromMap(openaiConfig, featureKeyCodexVideoReadBridge, CodexVideoReadBridgeLegacyExtraKey)
 }
 
-// VideoStore returns the in-memory MP4 staging store for server-side video_read.
+// VideoStore returns the in-memory staging store for Responses audio and video.
 func (s *OpenAIGatewayService) VideoStore() *openaivideo.Store {
 	if s == nil {
 		return nil
@@ -426,7 +426,11 @@ func isOpenAIVideoReadModelUnsupportedForAccount(
 		return false
 	}
 	_, upstreamModel := resolveOpenAIForwardMappedModels(account, effectiveModel, false)
-	return isCodexSparkModel(upstreamModel)
+	return mediaModelUnsupported(ctx, upstreamModel)
+}
+
+func mediaModelUnsupported(ctx context.Context, model string) bool {
+	return isCodexSparkModel(model) || (openaivideo.SingleTurn(ctx) && openai.GPT63ModelID(model) == "")
 }
 
 // OpenAIVideoReadLacksCompatibleCredential reports whether the caller's group
@@ -453,11 +457,9 @@ func (s *OpenAIGatewayService) OpenAIVideoReadLacksCompatibleCredential(ctx cont
 	return true
 }
 
-// OpenAIVideoReadSparkModelUnsupported reports whether requestedModel failed
-// video_read account selection solely because every persistently eligible
-// video_read OAuth account in the group maps it to a Spark model (or the
-// request explicitly targets a Spark model with no non-Spark video candidate).
-func (s *OpenAIGatewayService) OpenAIVideoReadSparkModelUnsupported(ctx context.Context, apiKey *APIKey, requestedModel string) (string, bool) {
+// OpenAIMediaModelUnsupported reports a permanent model mismatch only when
+// there is no compatible persistent candidate, including mapped aliases.
+func (s *OpenAIGatewayService) OpenAIMediaModelUnsupported(ctx context.Context, apiKey *APIKey, requestedModel string) (string, bool) {
 	requestedModel = strings.TrimSpace(requestedModel)
 	if s == nil || apiKey == nil || requestedModel == "" {
 		return "", false
@@ -467,7 +469,7 @@ func (s *OpenAIGatewayService) OpenAIVideoReadSparkModelUnsupported(ctx context.
 		return "", false
 	}
 	hasVideoAccount := false
-	sparkModel := ""
+	unsupportedModel := ""
 	for i := range accounts {
 		acc := &accounts[i]
 		if !acc.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityCodexVideoRead) {
@@ -482,19 +484,19 @@ func (s *OpenAIGatewayService) OpenAIVideoReadSparkModelUnsupported(ctx context.
 			continue
 		}
 		_, upstreamModel := resolveOpenAIForwardMappedModels(acc, effectiveModel, false)
-		if !isCodexSparkModel(upstreamModel) {
+		if !mediaModelUnsupported(ctx, upstreamModel) {
 			return "", false
 		}
-		if sparkModel == "" {
-			sparkModel = upstreamModel
+		if unsupportedModel == "" {
+			unsupportedModel = upstreamModel
 		}
 	}
-	if sparkModel != "" {
-		return sparkModel, true
+	if unsupportedModel != "" {
+		return unsupportedModel, true
 	}
 	probeAcc := &Account{Platform: PlatformOpenAI}
 	effectiveReqModel := resolveOpenAIVideoReadSchedulingModel(ctx, s.channelService, apiKey.GroupID, probeAcc, requestedModel)
-	if hasVideoAccount && isCodexSparkModel(effectiveReqModel) {
+	if hasVideoAccount && mediaModelUnsupported(ctx, effectiveReqModel) {
 		return effectiveReqModel, true
 	}
 	return "", false
@@ -557,8 +559,15 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 	forwardInputModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	clientModel := resolveOpenAIVideoClientModel(ctx, forwardInputModel)
 	billingModel, upstreamModel := resolveOpenAIForwardMappedModels(account, forwardInputModel, false)
-	if isCodexSparkModel(upstreamModel) {
+	singleTurn := openaivideo.SingleTurn(ctx)
+	clientStream := gjson.GetBytes(body, "stream").Bool()
+	if openai.GPT63ModelID(upstreamModel) != "" && !singleTurn {
+		ctx = openaivideo.WithNativeVideo(ctx)
+	} else if mediaModelUnsupported(ctx, upstreamModel) {
 		msg := fmt.Sprintf("model %s does not support video_read", upstreamModel)
+		if singleTurn {
+			msg = "client video and staged audio require gpt-6.3-astra"
+		}
 		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
 		return nil, s.writeOpenAIVideoLocalError(
 			c,
@@ -570,6 +579,10 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 	}
 	SetOpsUpstreamModel(c, upstreamModel)
 
+	proxyURL, err := resolveConfiguredProxyURL(ctx, nil, account.ProxyID, account.Proxy)
+	if err != nil {
+		return nil, s.writeOpenAIVideoLocalError(c, http.StatusBadGateway, "upstream_error", "Configured media proxy is unavailable", err)
+	}
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
 		return nil, err
@@ -578,11 +591,6 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 	accountID := strings.TrimSpace(account.GetChatGPTAccountID())
 	if token == "" || accountID == "" {
 		return nil, s.writeOpenAIVideoLocalError(c, http.StatusUnprocessableEntity, "invalid_request_error", openaivideo.ErrUnsupported.Error(), openaivideo.ErrUnsupported)
-	}
-
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
 	}
 
 	isCodexCLI := false
@@ -643,7 +651,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 			UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
 			ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, lastServiceTier),
 			ReasoningEffort:               lastReasoningEffort,
-			Stream:                        false,
+			Stream:                        clientStream,
 			OpenAIWSMode:                  false,
 			Duration:                      time.Since(startTime),
 			ClientDisconnect:              clientDisconnect,
@@ -673,7 +681,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		turnUsages = append(turnUsages, tu)
 	}
 
-	finalPayload, runErr := openaivideo.Run(ctx, body, remote, func(turnBody []byte, videoTurn *openaivideo.Turn) ([]byte, error) {
+	infer := func(turnBody []byte, videoTurn *openaivideo.Turn) ([]byte, error) {
 		if workingLease != nil {
 			_ = workingLease.SetInferResponseBytes(0)
 			// Reserve overlapping JSON decode + marshal scratch capacity before
@@ -730,8 +738,10 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 			return nil, openaivideo.ErrUnsupported
 		}
 
-		if prepareErr := videoTurn.Prepare(ctx, preparedBody); prepareErr != nil {
-			return nil, prepareErr
+		if videoTurn != nil {
+			if prepareErr := videoTurn.Prepare(ctx, preparedBody); prepareErr != nil {
+				return nil, prepareErr
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -740,7 +750,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		// Detach the already-prepared inference turn onto a bounded billing-drain
 		// context so mid-turn client disconnects still collect that turn's usage,
 		// while uploads/frame reads stay bound to ctx and subsequent rounds stop.
-		detachedTurnCtx, releaseDetachedTurnCtx := detachUpstreamContext(ctx, drainTimeout)
+		detachedTurnCtx, releaseDetachedTurnCtx := detachUpstreamContext(upstreamReq.Context(), drainTimeout)
 		defer releaseDetachedTurnCtx()
 		turnReqCtx, cancelTurnReq := pkghttputil.NewUpstreamAttemptContext(detachedTurnCtx, drainTimeout)
 		defer cancelTurnReq()
@@ -787,6 +797,11 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		if resp.StatusCode >= http.StatusBadRequest {
 			errBody := s.readUpstreamErrorBody(resp)
 			errBody = s.redactAgentIdentitySensitiveBody(turnReqCtx, account, errBody)
+			lastRespHeader = resp.Header.Clone()
+			lastRequestID = resp.Header.Get("x-request-id")
+			if usage, ok := extractOpenAIUsageFromJSONBytes(errBody); ok && openAIUsageHasBillableTokens(usage) {
+				recordTurnUsage(usage, serviceTier, "")
+			}
 			if hit, code, cyberMsg := detectOpenAICyberPolicy(errBody); hit {
 				MarkOpsCyberPolicy(c, CyberPolicyMark{
 					Code:           code,
@@ -797,8 +812,6 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 					UpstreamOutTok: consumedUsage.OutputTokens,
 				})
 				setOpsUpstreamError(c, resp.StatusCode, cyberMsg, truncateString(string(errBody), 2048))
-				lastRespHeader = resp.Header.Clone()
-				lastRequestID = resp.Header.Get("x-request-id")
 				if ctx.Err() == nil && c != nil && c.Writer != nil && !c.Writer.Written() {
 					writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 					contentType := resp.Header.Get("Content-Type")
@@ -812,6 +825,10 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 				return nil, openaivideo.NewPostUploadStatusError(resp.StatusCode)
 			}
 			upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(errBody)))
+			if singleTurn && !IsResponseCommitted(c) && !openAIUsageHasBillableTokens(consumedUsage) &&
+				s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, errBody) {
+				return nil, openaivideo.NewPreUploadStatusError(resp.StatusCode, resp.Header, errBody)
+			}
 			setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				ProxyID:            opsUpstreamProxyID(account),
@@ -860,7 +877,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 				return nil, err
 			}
 		}
-		turnJSON, turnUsage, hasTurnUsage, observedTurnTier, parseErr := s.extractOpenAIVideoTurnResponseJSON(c, resp, account, rawRespBody, finalTurnModel, &consumedUsage, len(turnUsages) == 0)
+		turnJSON, turnUsage, hasTurnUsage, observedTurnTier, parseErr := s.extractOpenAIVideoTurnResponseJSON(c, resp, account, rawRespBody, finalTurnModel, &consumedUsage, len(turnUsages) == 0, singleTurn)
 		billableTurnUsage := hasTurnUsage && openAIUsageHasBillableTokens(turnUsage)
 		if billableTurnUsage {
 			lastServiceTier = serviceTier
@@ -891,11 +908,23 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 			return nil, err
 		}
 		return turnJSON, nil
-	})
+	}
+	var finalPayload []byte
+	var runErr error
+	if singleTurn {
+		finalPayload, runErr = openaivideo.RunSingle(ctx, body, infer)
+	} else {
+		finalPayload, runErr = openaivideo.Run(ctx, body, remote, infer)
+	}
 
 	if runErr != nil {
 		if ctx.Err() != nil {
 			return partialResultOrNil(true), ctx.Err()
+		}
+		if singleTurn && !openAIUsageHasBillableTokens(consumedUsage) && !IsResponseCommitted(c) {
+			if failover, ok := errors.AsType[*UpstreamFailoverError](runErr); ok {
+				return nil, failover
+			}
 		}
 		if fastBlockedErr != nil {
 			writeOpenAIFastPolicyBlockedResponse(c, fastBlockedErr)
@@ -956,6 +985,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		}
 	}
 	finalPayload = restoreOpenAIResponsesInstructionsEchoInResponse(c, finalPayload)
+	finalPayload = restoreCodexToolNamesFromContext(c, finalPayload)
 	finalPayload = ensureOpenAIResponseObjectCreatedAt(finalPayload)
 	if workingLease != nil {
 		if err := workingLease.SetTurnPayloadBytes(int64(len(finalPayload))); err != nil {
@@ -971,10 +1001,14 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		if lastRespHeader != nil {
 			responseheaders.WriteFilteredHeaders(c.Writer.Header(), lastRespHeader, s.responseHeaderFilter)
 		}
-		// Ensure Content-Type is explicitly application/json after copying filtered
-		// upstream headers (which may carry text/event-stream from Codex SSE).
-		c.Writer.Header().Set("Content-Type", "application/json")
-		c.Data(http.StatusOK, "application/json", finalPayload)
+		if clientStream {
+			if err := openaivideo.WriteStream(c.Writer, finalPayload); err != nil {
+				return buildForwardResult(usageValue, lastResponseID, true), err
+			}
+		} else {
+			c.Writer.Header().Set("Content-Type", "application/json")
+			c.Data(http.StatusOK, "application/json", finalPayload)
+		}
 	}
 
 	return buildForwardResult(usageValue, strings.TrimSpace(extractOpenAIResponseIDFromJSONBytes(finalPayload)), false), nil
@@ -1023,6 +1057,14 @@ func (s *OpenAIGatewayService) prepareOpenAIVideoTurnPayload(
 	if err := decodeOpenAIJSONUseNumber(working, &decoded); err != nil {
 		return nil, "", nil, nil, fmt.Errorf("decode video turn payload: %w", err)
 	}
+	if openaivideo.SingleTurn(ctx) {
+		// The media path does not generate or bill images. Drop passive
+		// image_gen namespaces; reject explicit image requests instead.
+		if IsExplicitImageGenerationIntentValidated(openAIResponsesEndpoint, upstreamModel, working) {
+			return nil, "", nil, nil, openaivideo.NewTurnError("image generation cannot be combined with media reading")
+		}
+		stripOpenAIImageGenerationTools(decoded)
+	}
 
 	if reasoning, ok := decoded["reasoning"].(map[string]any); ok {
 		if effort, _ := reasoning["effort"].(string); strings.TrimSpace(effort) == "minimal" {
@@ -1047,7 +1089,10 @@ func (s *OpenAIGatewayService) prepareOpenAIVideoTurnPayload(
 	if codexResult.Error != nil {
 		return nil, "", nil, nil, codexResult.Error
 	}
-	ensureOpenAIVideoReasoningInclude(decoded)
+	setCodexToolNameReverse(c, codexResult.ToolNameReverse)
+	if !openaivideo.SingleTurn(ctx) {
+		ensureOpenAIVideoReasoningInclude(decoded)
+	}
 
 	clientPromptCacheKey, _ := decoded["prompt_cache_key"].(string)
 	_ = applyCodexClientMetadata(decoded, account)
@@ -1062,7 +1107,7 @@ func (s *OpenAIGatewayService) prepareOpenAIVideoTurnPayload(
 	if c != nil && c.Request != nil {
 		clientHeaders = c.Request.Header
 	}
-	fpIDs := resolveCodexFingerprintIDsFromRequest(account, clientHeaders)
+	fpIDs := resolveCodexFingerprintIDsFromRequest(c, account, clientHeaders)
 	if fpIDs != nil {
 		_ = applyCodexFingerprintClientMetadata(decoded, fpIDs)
 	}
@@ -1140,12 +1185,12 @@ func (s *OpenAIGatewayService) doOpenAIVideoDirectHTTP(
 	req *http.Request,
 	proxyURL string,
 	account *Account,
-	allowCodexCompression bool,
+	inference bool,
 ) (*http.Response, error) {
 	reqCtx := WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI)
 	reqCtx = WithHTTPUpstreamRedirectsDisabled(reqCtx)
 	req = req.WithContext(reqCtx)
-	if allowCodexCompression && account.IsCodexRequestCompressionEnabled() && isCodexResponsesUpstreamRequest(req) {
+	if inference && account.IsCodexRequestCompressionEnabled() && isCodexResponsesUpstreamRequest(req) {
 		lease := openaivideo.WorkingLeaseFromContext(reqCtx)
 		origLen := req.ContentLength
 		if origLen < 0 {
@@ -1170,7 +1215,15 @@ func (s *OpenAIGatewayService) doOpenAIVideoDirectHTTP(
 			}
 		}
 	}
-	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	var resp *http.Response
+	var err error
+	if inference {
+		// Inference must honor the same route and quality policy as text.
+		// Upload, signed blob and frame requests must never inherit its cookies.
+		resp, err = s.doOpenAIUpstream(req, proxyURL, account)
+	} else {
+		resp, err = s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1538,6 +1591,7 @@ func (s *OpenAIGatewayService) extractOpenAIVideoTurnResponseJSON(
 	mappedModel string,
 	priorUsage *OpenAIUsage,
 	observeWhenUnbilled bool,
+	singleTurn bool,
 ) ([]byte, OpenAIUsage, bool, string, error) {
 	turnObserver := &upstreamResponseModelObserver{}
 	looksSSE := bodyHasSSEFraming(rawBody)
@@ -1610,6 +1664,10 @@ func (s *OpenAIGatewayService) extractOpenAIVideoTurnResponseJSON(
 			}
 			msg := extractOpenAISSEErrorMessage(terminalPayload)
 			if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, false, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
+				if singleTurn && !openAIUsageHasBillableTokens(failedUsage) {
+					// The classifier has already applied account side effects.
+					return nil, failedUsage, hasFailedUsage, observedTier, failoverErr
+				}
 				return nil, failedUsage, hasFailedUsage, observedTier, openaivideo.NewPostUploadStatusError(failoverErr.StatusCode)
 			}
 			return nil, failedUsage, hasFailedUsage, observedTier, openaivideo.NewPostUploadStatusError(http.StatusBadGateway)
@@ -1684,6 +1742,10 @@ func (s *OpenAIGatewayService) writeOpenAIVideoLocalError(
 	message string,
 	cause error,
 ) error {
+	if c != nil && c.Writer != nil && c.Writer.Written() && !IsResponseCommitted(c) && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
+		MarkResponseCommitted(c)
+		writeOpenAICompactSSEFailureMessage(c, status, errType, message)
+	}
 	if c != nil && c.Writer != nil && !c.Writer.Written() {
 		MarkResponseCommitted(c)
 		c.JSON(status, gin.H{

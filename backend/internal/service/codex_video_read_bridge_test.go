@@ -1096,6 +1096,61 @@ func TestCodexVideoReadBridgePerTurnLongContextPricing(t *testing.T) {
 	require.InDelta(t, 2*single150kLog.TotalCost, multiTurnLog.TotalCost, 1e-9)
 }
 
+func TestCodexVideoReadBridgeSingleTurnFailureBoundary(t *testing.T) {
+	body := []byte(`{"model":"gpt-6.3-astra","tools":[{"type":"video_read","execution":"client"}],"input":[{"role":"user","content":[{"type":"input_video_reference","execution":"client","video_id":"clip"}]}]}`)
+	const failed = `{"type":"response.failed","response":{"status":"failed","error":{"type":"server_error","message":"temporary issue"}}}`
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		retry  bool
+	}{
+		{"SSE before usage", 200, failed, true},
+		{"SSE after usage", 200, strings.Replace(failed, `"status":`, `"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15},"status":`, 1), false},
+		{"HTTP policy after usage", 400, `{"error":{"code":"cyber_policy","message":"Blocked by cyber policy","type":"invalid_request_error"},"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Gateway.CodexVideoReadBridgeEnabled = true
+			account := &Account{ID: 777, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "test", "chatgpt_account_id": "acct_test"}}
+			upstream := &scriptedVideoUpstream{handler: func(req *http.Request, _ []byte, _ int) (*http.Response, error) {
+				require.Equal(t, chatgptCodexURL, req.URL.String())
+				response, content := tc.body, "application/json"
+				if tc.status == 200 {
+					response = "event: response.failed\ndata: " + response + "\n\n"
+					content = "text/event-stream"
+				}
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(response)), Header: http.Header{"Content-Type": []string{content}, "X-Request-Id": []string{"test-media-req"}}}, nil
+			}}
+			svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			ctx, release, err := svc.VideoStore().Bind(t.Context(), openaivideo.OwnerHash{}, false, body)
+			require.NoError(t, err)
+			defer release()
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			result, err := svc.Forward(ctx, c, account, body)
+			require.Error(t, err)
+			var retry *UpstreamFailoverError
+			require.Equal(t, tc.retry, errors.As(err, &retry))
+			if tc.retry {
+				require.Nil(t, result)
+				require.False(t, c.Writer.Written())
+				return
+			}
+			require.NotNil(t, result)
+			require.Equal(t, 10, result.Usage.InputTokens)
+			require.Equal(t, 5, result.Usage.OutputTokens)
+			require.Equal(t, "test-media-req", result.RequestID)
+			if tc.status == 400 {
+				require.NotNil(t, GetOpsCyberPolicy(c))
+				require.Equal(t, 10, GetOpsCyberPolicy(c).UpstreamInTok)
+				require.Equal(t, 5, GetOpsCyberPolicy(c).UpstreamOutTok)
+			}
+		})
+	}
+}
+
 func TestCodexVideoReadBridgeCyberPolicyAndFailedTurnUsageSettlement(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const stagedFileID = "file-00112233445566778899eeff"
@@ -1334,11 +1389,11 @@ func TestCodexVideoReadBridgeRound2Regressions(t *testing.T) {
 		require.Equal(t, "video_read_spark_unsupported", nativeReason)
 
 		apiKey := &APIKey{ID: 2, GroupID: &gid, Group: &Group{ID: gid, Platform: PlatformComposite}}
-		sparkModel, unsupported := svc.OpenAIVideoReadSparkModelUnsupported(poolCtx, apiKey, "pool-public-video")
+		sparkModel, unsupported := svc.OpenAIMediaModelUnsupported(poolCtx, apiKey, "pool-public-video")
 		require.True(t, unsupported)
 		require.Equal(t, "gpt-5.3-codex-spark", sparkModel)
 
-		nativeSparkModel, nativeUnsupported := svc.OpenAIVideoReadSparkModelUnsupported(poolCtx, apiKey, "gpt-5.4")
+		nativeSparkModel, nativeUnsupported := svc.OpenAIMediaModelUnsupported(poolCtx, apiKey, "gpt-5.4")
 		require.True(t, nativeUnsupported)
 		require.Equal(t, "gpt-5.3-codex-spark", nativeSparkModel)
 	})

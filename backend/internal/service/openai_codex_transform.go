@@ -1977,7 +1977,7 @@ func isCodexToolCallItemType(typ string) bool {
 // as is: neither stripped nor rewritten to the fc_ prefix.
 func isCodexVerbatimCallIDItemType(typ string) bool {
 	switch typ {
-	case "video_read_call", "video_read_call_output":
+	case "video_read_call", "video_read_call_output", "video_metadata_call", "video_metadata_call_output":
 		return true
 	default:
 		return false

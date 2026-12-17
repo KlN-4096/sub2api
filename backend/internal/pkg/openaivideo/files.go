@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	// DefaultMaxFileBytes bounds a single uploaded MP4 file (32 MiB).
+	// DefaultMaxFileBytes bounds a single uploaded media file (32 MiB).
 	DefaultMaxFileBytes int64 = 32 << 20
 	// DefaultMaxTotalBytes bounds stored plus in-flight upload memory (128 MiB).
 	DefaultMaxTotalBytes int64 = 128 << 20
@@ -43,7 +43,7 @@ const (
 	// inspection loops per instance so unpooled JSON/HTTP scratch allocations
 	// remain strictly bounded.
 	DefaultMaxActiveReads = 8
-	// DefaultTTL is how long an uploaded MP4 remains readable in memory.
+	// DefaultTTL is how long an uploaded file remains readable in memory.
 	DefaultTTL = 15 * time.Minute
 	// DefaultUploadTimeout bounds the total wall-clock read duration of one
 	// upload so slow trickling chunked streams cannot pin staging quota.
@@ -108,7 +108,7 @@ func DeriveOwnerHash(userID, apiKeyID int64, apiKey string) (OwnerHash, bool) {
 	return owner, true
 }
 
-// Store keeps short-lived uploaded MP4 videos in memory only. Bytes never touch
+// Store keeps short-lived uploaded media in memory only. Bytes never touch
 // disk, are addressed by an opaque random ID, and are visible only to the
 // caller identity that uploaded them. Global, per-user, and per-caller limits
 // count in-flight reservations, stored files, and leased removals.
@@ -146,6 +146,7 @@ type ownerUsage struct {
 type storedFile struct {
 	owner    OwnerHash
 	data     []byte
+	media    mediaType
 	size     int64 // accounted bytes (buffer capacity)
 	filename string
 	created  time.Time
@@ -633,8 +634,13 @@ func (s *Store) Upload(c *gin.Context, owner OwnerHash, hasOwner bool) {
 		writeFileError(c, http.StatusBadRequest, "invalid_request_error", "missing_file", "file", "file is required")
 		return
 	}
-	if errMP4 := ValidateMP4(data); errMP4 != nil {
-		writeFileError(c, http.StatusBadRequest, "invalid_request_error", "invalid_file_format", "file", "file must be an MP4 video: "+errMP4.Error())
+	media, formatErr := detectMedia(data)
+	if formatErr != nil {
+		writeFileError(c, http.StatusBadRequest, "invalid_request_error", "invalid_file_format", "file", formatErr.Error())
+		return
+	}
+	if media.audioMIME != "" && len(data) > maxStagedAudioBytes {
+		writeFileError(c, http.StatusRequestEntityTooLarge, "invalid_request_error", "file_too_large", "file", "Audio upload exceeds the 12 MiB limit")
 		return
 	}
 	// Trim the read buffer to its exact size when the transient copy fits the
@@ -646,7 +652,7 @@ func (s *Store) Upload(c *gin.Context, owner OwnerHash, hasOwner bool) {
 		s.releaseExtra(owner, int64(len(data)))
 	}
 
-	id, entry, ok := s.commit(owner, data, sanitizeFilename(filename), reserved)
+	id, entry, ok := s.commit(owner, data, media, sanitizeFilename(filename), reserved)
 	if !ok {
 		writeFileError(c, http.StatusServiceUnavailable, "server_error", "video_storage_full", "", "Temporary video storage is full; retry later")
 		return
@@ -976,7 +982,7 @@ func (s *Store) chargeLocked(owner OwnerHash, bytes int64, files int) {
 	}
 }
 
-func (s *Store) commit(owner OwnerHash, data []byte, filename string, reserved int64) (string, *storedFile, bool) {
+func (s *Store) commit(owner OwnerHash, data []byte, media mediaType, filename string, reserved int64) (string, *storedFile, bool) {
 	id, errID := newFileID()
 	if errID != nil {
 		return "", nil, false
@@ -994,6 +1000,7 @@ func (s *Store) commit(owner OwnerHash, data []byte, filename string, reserved i
 	entry := &storedFile{
 		owner:    owner,
 		data:     data,
+		media:    media,
 		size:     int64(cap(data)),
 		filename: filename,
 		created:  now,
@@ -1011,6 +1018,14 @@ func (s *Store) commit(owner OwnerHash, data []byte, filename string, reserved i
 // immediately, while owner and global memory quotas are refunded only after the
 // last active lease is released.
 func (s *Store) Acquire(owner OwnerHash, hasOwner bool, id string) ([]byte, func(), bool) {
+	entry, release, ok := s.acquireMedia(owner, hasOwner, id)
+	if !ok {
+		return nil, nil, false
+	}
+	return entry.data, release, true
+}
+
+func (s *Store) acquireMedia(owner OwnerHash, hasOwner bool, id string) (*storedFile, func(), bool) {
 	if s == nil || !hasOwner || !validStoreFileID(id) {
 		return nil, nil, false
 	}
@@ -1026,9 +1041,8 @@ func (s *Store) Acquire(owner OwnerHash, hasOwner bool, id string) ([]byte, func
 		return nil, nil, false
 	}
 	entry.refs++
-	data := entry.data
 	s.mu.Unlock()
-	return data, sync.OnceFunc(func() {
+	return entry, sync.OnceFunc(func() {
 		s.releaseLease(entry)
 	}), true
 }
@@ -1278,6 +1292,17 @@ func childBoxes(b []byte, visit func(mp4Box) error) error {
 
 // ValidateMP4 checks that data is a valid ISO BMFF MP4 container carrying a video track.
 func ValidateMP4(data []byte) error {
+	var tracks mediaTracks
+	if err := inspectMP4(data, &tracks); err != nil {
+		return err
+	}
+	if !tracks.video {
+		return errors.New("missing video track")
+	}
+	return nil
+}
+
+func inspectMP4(data []byte, tracks *mediaTracks) error {
 	var boxes []mp4Box
 	if err := childBoxes(data, func(box mp4Box) error {
 		if len(boxes) >= 4096 {
@@ -1295,7 +1320,7 @@ func ValidateMP4(data []byte) error {
 	if len(ftyp) < 8 || (len(ftyp)-8)%4 != 0 {
 		return errors.New("invalid ftyp box")
 	}
-	branded := mp4Brands[string(ftyp[0:4])]
+	branded := mp4Brands[string(ftyp[0:4])] || string(ftyp[0:4]) == "M4A "
 	for i := 8; i+4 <= len(ftyp) && !branded; i += 4 {
 		branded = mp4Brands[string(ftyp[i:i+4])]
 	}
@@ -1321,8 +1346,7 @@ func ValidateMP4(data []byte) error {
 	if mdatCount == 0 {
 		return errors.New("missing mdat box")
 	}
-	hasVideo := false
-	errVideo := childBoxes(moov, func(trak mp4Box) error {
+	return childBoxes(moov, func(trak mp4Box) error {
 		if trak.typ != "trak" {
 			return nil
 		}
@@ -1331,18 +1355,16 @@ func ValidateMP4(data []byte) error {
 				return nil
 			}
 			return childBoxes(mdia.body, func(hdlr mp4Box) error {
-				if hdlr.typ == "hdlr" && len(hdlr.body) >= 12 && string(hdlr.body[8:12]) == "vide" {
-					hasVideo = true
+				if hdlr.typ == "hdlr" && len(hdlr.body) >= 12 {
+					switch string(hdlr.body[8:12]) {
+					case "vide":
+						tracks.video = true
+					case "soun":
+						tracks.audio = true
+					}
 				}
 				return nil
 			})
 		})
 	})
-	if errVideo != nil {
-		return errVideo
-	}
-	if !hasVideo {
-		return errors.New("missing video track")
-	}
-	return nil
 }

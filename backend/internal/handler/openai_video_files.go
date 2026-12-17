@@ -3,10 +3,10 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -26,13 +26,13 @@ func videoCallerOwner(subject middleware2.AuthSubject, apiKey *service.APIKey) (
 	return openaivideo.DeriveOwnerHash(subject.UserID, apiKey.ID, secret)
 }
 
-// IsVideoReadBridgeEnabledForAPIKey reports whether temporary MP4 staging and
-// server-side video_read bridging are enabled for apiKey's group.
+// IsVideoReadBridgeEnabledForAPIKey reports whether temporary media staging and
+// video_read bridging are enabled for apiKey's group.
 func (h *OpenAIGatewayHandler) IsVideoReadBridgeEnabledForAPIKey(ctx context.Context, apiKey *service.APIKey) bool {
 	return h != nil && h.gatewayService != nil && h.gatewayService.IsCodexVideoReadBridgeEnabledForAPIKey(ctx, apiKey)
 }
 
-// UploadVideoFile handles POST /v1/files for temporary in-memory MP4 staging.
+// UploadVideoFile handles POST /v1/files for temporary in-memory media staging.
 func (h *OpenAIGatewayHandler) UploadVideoFile(c *gin.Context) {
 	apiKey, hasAPIKey := middleware2.GetAPIKeyFromContext(c)
 	subject, hasSubject := middleware2.GetAuthSubjectFromContext(c)
@@ -56,7 +56,7 @@ func (h *OpenAIGatewayHandler) UploadVideoFile(c *gin.Context) {
 	h.gatewayService.VideoStore().Upload(c, owner, ok)
 }
 
-// DeleteVideoFile handles DELETE /v1/files/:file_id for staged MP4 cleanup.
+// DeleteVideoFile handles DELETE /v1/files/:file_id for staged media cleanup.
 func (h *OpenAIGatewayHandler) DeleteVideoFile(c *gin.Context) {
 	apiKey, hasAPIKey := middleware2.GetAPIKeyFromContext(c)
 	subject, hasSubject := middleware2.GetAuthSubjectFromContext(c)
@@ -104,7 +104,7 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
 	if h == nil || h.gatewayService == nil || !openaivideo.MayContainVideoReference(body) {
 		return false, nil, false
 	}
-	fileID, matched, refErr := openaivideo.Reference(body)
+	_, matched, refErr := openaivideo.Reference(body)
 	if !matched {
 		return false, nil, false
 	}
@@ -123,26 +123,20 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", refErr.Error())
 		return true, nil, true
 	}
-	owner, ownerOK := videoCallerOwner(subject, apiKey)
-	store := h.gatewayService.VideoStore()
-	videoBytes, releaseFileLease, found := store.Acquire(owner, ownerOK, fileID)
-	if !found {
-		h.errorResponse(c, http.StatusNotFound, "invalid_request_error", "Video file not found")
-		return true, nil, true
-	}
 	if requestPlatform != service.PlatformOpenAI {
-		if releaseFileLease != nil {
-			releaseFileLease()
-		}
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "video_read requires an OpenAI OAuth model")
 		return true, nil, true
 	}
-	releaseAll := sync.OnceFunc(func() {
-		if releaseFileLease != nil {
-			releaseFileLease()
+	owner, ownerOK := videoCallerOwner(subject, apiKey)
+	ctx, releaseAll, err := h.gatewayService.VideoStore().Bind(c.Request.Context(), owner, ownerOK, body)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, openaivideo.ErrFileNotFound) {
+			status = http.StatusNotFound
 		}
-	})
-	ctx := openaivideo.WithFile(c.Request.Context(), fileID, videoBytes)
+		h.errorResponse(c, status, "invalid_request_error", err.Error())
+		return true, nil, true
+	}
 	ctx = openaivideo.WithClientModel(ctx, clientRequestedModel(c, reqModel))
 	if h.securityAuditCoordinator != nil || h.contentModerationService != nil {
 		ctx = openaivideo.WithFrameModerator(ctx, h.buildVideoFrameModerator(c, reqLog, apiKey, subject, reqModel))
