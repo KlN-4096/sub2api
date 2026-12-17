@@ -1136,7 +1136,7 @@ type GatewayConfig struct {
 	// CodexImageGenerationBridgeEnabled: 是否为 Codex `/v1/responses` 自动注入 image_generation 工具和桥接指令。
 	// 默认关闭，避免纯文本 Codex 请求被意外改写；显式携带 image_generation 工具的请求仍按分组能力转发。
 	CodexImageGenerationBridgeEnabled bool `mapstructure:"codex_image_generation_bridge_enabled"`
-	// CodexVideoReadBridgeEnabled: 是否启用 OpenAI 进程内内存 MP4 暂存（/v1/files）与 `/v1/responses` video_read 服务端桥接。
+	// CodexVideoReadBridgeEnabled: 是否启用 OpenAI 进程内音视频暂存（/v1/files）与 `/v1/responses` 客户端、服务端 video_read 桥接。
 	// 默认关闭（需显式开启）；对直连 OpenAI OAuth 生效，OpenAI API Key 账号需在账号级显式开启 `extra.codex_video_read_bridge=true`。
 	// 暂存文件仅驻留当前实例内存（不落盘、不写入 Redis），多副本部署需在网关/负载均衡层按 Authorization 头保持副本亲和。
 	CodexVideoReadBridgeEnabled bool `mapstructure:"codex_video_read_bridge_enabled"`
