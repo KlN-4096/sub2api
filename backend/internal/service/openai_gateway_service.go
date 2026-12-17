@@ -266,7 +266,7 @@ type OpenAIForwardResult struct {
 	// GatewayPoolApplied 记这一发**真的**把网关池那张 pair 注入了出站头（openai_gwpool.go）。
 	// 由转发入口的 sink 在返回前 publish；零值 = 没注入（非推理面、没接管、没活票都落零值）。
 	GatewayPoolApplied OpenAIGatewayPoolApplied
-	Usage           OpenAIUsage
+	Usage              OpenAIUsage
 	// TurnUsages preserves per-turn usage slices for server-side multi-turn loops
 	// (such as video_read) so context-tier pricing evaluates each turn individually
 	// while Usage retains the client-facing aggregate totals.
@@ -512,15 +512,15 @@ type OpenAIGatewayService struct {
 	openaiRecordingOnce   sync.Once
 	openaiRecording       *upstreamrecord.Recorder
 
-	openaiWSPoolOnce               sync.Once
-	openaiWSStateStoreOnce         sync.Once
-	openaiSchedulerOnce            sync.Once
-	openaiProxyStreamCircuitOnce   sync.Once
-	openaiWSPassthroughDialerOnce  sync.Once
-	openaiModelTransientOnce       sync.Once
-	openaiVideoStoreOnce           sync.Once
-	agentIdentityTaskMu            sync.Mutex
-	openaiWSPool                   *openAIWSConnPool
+	openaiWSPoolOnce              sync.Once
+	openaiWSStateStoreOnce        sync.Once
+	openaiSchedulerOnce           sync.Once
+	openaiProxyStreamCircuitOnce  sync.Once
+	openaiWSPassthroughDialerOnce sync.Once
+	openaiModelTransientOnce      sync.Once
+	openaiVideoStoreOnce          sync.Once
+	agentIdentityTaskMu           sync.Mutex
+	openaiWSPool                  *openAIWSConnPool
 	// codexCookies：推理面按账号隔离的 ChatGPT cookie 罐（openai_codex_cookies.go），HTTP 与 WS 握手共用。
 	codexCookies                   openAICodexCookieStore
 	gatewayReporterMu              sync.Mutex

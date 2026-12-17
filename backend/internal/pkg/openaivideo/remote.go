@@ -57,7 +57,7 @@ const (
 	maxErrorBodyBytes        = 512
 
 	// DefaultMaxTurnFrameBytes is the total data-URL byte budget allowed for
-	// extracted video frames across all rounds of one video_read request.
+	// extracted video frames and audio across all rounds of one video_read request.
 	DefaultMaxTurnFrameBytes = 16 << 20
 	// DefaultIdleReadTimeout bounds stalls between upstream stream chunks when
 	// no explicit timeout is configured by the caller.
@@ -225,7 +225,7 @@ func (r Remote) Upload(ctx context.Context, data []byte, model string) (string, 
 	return fileURIPrefix + createResp.FileID, nil
 }
 
-// View returns up to 12 frames of ref between start and end as image data URLs, in order.
+// View returns up to 12 frames of ref in order, then the matching audio if present.
 // end <= 0 lets the server choose the window end; fps <= 0 uses the server default.
 func (r Remote) View(ctx context.Context, ref string, start, end, fps float64) ([]string, error) {
 	if err := r.checkReady(); err != nil {
@@ -261,7 +261,13 @@ func (r Remote) View(ctx context.Context, ref string, start, end, fps float64) (
 	if err := setAll(args, "resolution", viewResolution); err != nil {
 		return nil, err
 	}
-	if err := args.SetRaw("modalities", `["frames"]`); err != nil {
+	file := fileFromContext(ctx)
+	withAudio := file.native && file.hasAudio
+	modalities := `["frames"]`
+	if withAudio {
+		modalities = `["frames","audio"]`
+	}
+	if err := args.SetRaw("modalities", modalities); err != nil {
 		return nil, err
 	}
 
@@ -301,7 +307,7 @@ func (r Remote) View(ctx context.Context, ref string, start, end, fps float64) (
 	if err != nil {
 		return nil, err
 	}
-	frames, _, err := framesFromResult(result, frameBudget, session.workingLease)
+	frames, _, err := mediaFromResult(result, frameBudget, session.workingLease, withAudio)
 	if err != nil {
 		return nil, err
 	}
@@ -1148,7 +1154,7 @@ func isResponseFor(message []byte, id string) bool {
 	return strings.TrimSpace(parsed.Get("id").Raw) == id && (parsed.Get("result").Exists() || parsed.Get("error").Exists())
 }
 
-func framesFromResult(result []byte, maxFrameBytes int, lease *WorkingLease) ([]string, int, error) {
+func mediaFromResult(result []byte, maxFrameBytes int, lease *WorkingLease, withAudio bool) ([]string, int, error) {
 	if maxFrameBytes <= 0 {
 		maxFrameBytes = DefaultMaxTurnFrameBytes
 	}
@@ -1167,8 +1173,8 @@ func framesFromResult(result []byte, maxFrameBytes int, lease *WorkingLease) ([]
 	if !content.IsArray() {
 		return nil, 0, errors.New("openaivideo: decode video_view result: missing content array")
 	}
-	var text string
-	frames := make([]string, 0, maxFrames)
+	var text, audio string
+	frames := make([]string, 0, maxFrames+1)
 	totalBytes := 0
 	var reservedBytes int64
 	refundOnErr := func() {
@@ -1182,17 +1188,22 @@ func framesFromResult(result []byte, maxFrameBytes int, lease *WorkingLease) ([]
 			refundOnErr()
 			return nil, 0, errors.New("openaivideo: decode video_view result: invalid content block")
 		}
-		switch block.Get("type").String() {
+		kind := block.Get("type").String()
+		switch kind {
 		case "text":
 			if text == "" {
 				text = block.Get("text").String()
 			}
-		case "image":
-			if isError || len(frames) == maxFrames {
+		case "image", "audio":
+			if isError || (kind == "image" && len(frames) == maxFrames) || (kind == "audio" && !withAudio) {
 				continue
 			}
 			mimeType := block.Get("mimeType").String()
-			if !validImageMIME(mimeType) {
+			if kind == "audio" && (audio != "" || (mimeType != "audio/wav" && mimeType != "audio/mp4")) {
+				refundOnErr()
+				return nil, 0, errors.New("openaivideo: invalid or duplicate audio clip")
+			}
+			if kind == "image" && !validImageMIME(mimeType) {
 				refundOnErr()
 				return nil, 0, fmt.Errorf("openaivideo: video_view returned unsupported image type %q", truncate(mimeType))
 			}
@@ -1204,7 +1215,7 @@ func framesFromResult(result []byte, maxFrameBytes int, lease *WorkingLease) ([]
 			}
 			if !validStdBase64(dataStr) {
 				refundOnErr()
-				return nil, 0, errors.New("openaivideo: video_view returned invalid base64 image data")
+				return nil, 0, errors.New("openaivideo: video_view returned invalid base64 media data")
 			}
 			if lease != nil {
 				if errReserve := lease.AddFrameBytes(int64(frameLen)); errReserve != nil {
@@ -1213,7 +1224,12 @@ func framesFromResult(result []byte, maxFrameBytes int, lease *WorkingLease) ([]
 				}
 				reservedBytes += int64(frameLen)
 			}
-			frames = append(frames, "data:"+mimeType+";base64,"+dataStr)
+			url := "data:" + mimeType + ";base64," + dataStr
+			if kind == "audio" {
+				audio = url
+			} else {
+				frames = append(frames, url)
+			}
 			totalBytes += frameLen
 		}
 	}
@@ -1224,6 +1240,9 @@ func framesFromResult(result []byte, maxFrameBytes int, lease *WorkingLease) ([]
 	if len(frames) == 0 {
 		refundOnErr()
 		return nil, 0, fmt.Errorf("%w: %s", ErrNoVideoFrames, truncate(text))
+	}
+	if audio != "" {
+		frames = append(frames, audio)
 	}
 	return frames, totalBytes, nil
 }

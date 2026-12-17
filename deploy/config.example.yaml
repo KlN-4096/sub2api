@@ -345,22 +345,23 @@ gateway:
   # 默认 false：保持纯文本 Codex 请求不被改写；客户端显式提供 image_generation tool 时，
   # 仍会在分组允许图片生成的情况下正常转发。
   codex_image_generation_bridge_enabled: false
-  # Enable opt-in temporary MP4 staging (/v1/files) and server-side video_read bridging
-  # for non-streaming /v1/responses requests backed by direct OpenAI OAuth credentials
-  # (OpenAI API key accounts backed by OAuth/video_read relays can opt in per account via
-  # extra.codex_video_read_bridge=true and never inherit global/channel enablement).
-  # 是否为直连 OpenAI OAuth 账号开启可选的内存 MP4 暂存（/v1/files）与非流式 /v1/responses 服务端 video_read 桥接
-  # （上游为 OAuth/video_read 网关的 OpenAI API Key 账号可在账号级显式开启 extra.codex_video_read_bridge=true，
-  # 不会随全局或渠道开关隐式开启）。
+  # Direct OpenAI OAuth: /v1/files media staging (15 min, 32 MiB video / 12 MiB audio)
+  # and stateless /v1/responses video_read (JSON or buffered SSE). Client video, soundtracks
+  # and audio file references require GPT-6.3 Astra. Inline audio is passed through separately.
+  # 直连 OpenAI OAuth：音视频内存暂存及无状态 video_read 桥接（JSON 或缓冲 SSE）。
+  # 客户端视频、视频音轨和音频文件引用需要 GPT-6.3 Astra；不影响原有内联音频。
+  # API key relays support non-streaming hosted video only and must opt in via
+  # extra.codex_video_read_bridge=true. They never inherit channel or global enablement.
+  # API Key 仅中继非流式托管视频，须账号显式开启，不继承渠道或全局启用设置。
   #
   # Default false keeps /v1/files disabled and passes /v1/responses requests untouched.
   # Can also be overridden per channel (features_config.codex_video_read_bridge) or per
   # account (extra.codex_video_read_bridge) with account -> channel -> global precedence.
-  # Staged MP4 bytes stay strictly in-process (never written to disk or Redis); multi-replica
+  # Staged media stays in-process (never written to disk or Redis); multi-replica
   # deployments must route /v1/files and /v1/responses with caller/Authorization sticky affinity.
   # 默认 false：关闭 /v1/files 且不拦截任何请求；也支持在渠道 features_config.codex_video_read_bridge
   # 或账号 extra.codex_video_read_bridge 按「账号 -> 渠道 -> 全局」优先级覆写。
-  # 暂存 MP4 仅驻留单实例进程内存（不落盘、不写 Redis），多副本部署需在负载均衡层按 Authorization 保持会话亲和。
+  # 暂存文件仅驻留单实例进程内存（不落盘、不写 Redis），多副本部署需在负载均衡层按 Authorization 保持会话亲和。
   codex_video_read_bridge_enabled: false
   # Optional: template file used to build the final top-level Codex `instructions`.
   # 可选：用于构建最终 Codex 顶层 `instructions` 的模板文件路径。

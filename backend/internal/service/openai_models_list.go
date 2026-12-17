@@ -389,7 +389,7 @@ func parsePositiveJSONInt64(raw json.RawMessage) (int64, bool) {
 // image_generation models). Shared by the admin test picker and pinned
 // /v1/models discovery so both apply identical passthrough and mapping rules.
 func openAIOAuthSupplementImageModels(account *Account, seen map[string]struct{}) []openai.Model {
-	if account == nil || !account.IsOpenAIOAuthLike() {
+	if account == nil || !account.TargetsChatGPTCodexUpstream() {
 		return nil
 	}
 	passthrough := account.IsOpenAIPassthroughEnabled()

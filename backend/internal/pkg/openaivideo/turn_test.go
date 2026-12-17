@@ -181,7 +181,7 @@ func TestVideoUnsupportedAndOrdinary(t *testing.T) {
 	}
 	for _, body := range []string{
 		strings.ReplaceAll(requestBody, "server", "client"),
-		strings.Replace(requestBody, `"model"`, `"stream":true,"model"`, 1),
+		strings.Replace(requestBody, `"model"`, `"stream":"true","model"`, 1),
 		strings.Replace(requestBody, "input_text", "input_video_reference", 1),
 		strings.Replace(requestBody, "file-control", "", 1),
 		strings.Replace(requestBody, `"role":"user"`, `"type":"compaction_trigger","role":"user"`, 1),

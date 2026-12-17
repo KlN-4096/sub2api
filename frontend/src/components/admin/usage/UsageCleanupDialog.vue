@@ -3,7 +3,6 @@
     <div class="space-y-4">
       <p class="break-words text-sm text-gray-700 dark:text-gray-200">{{ cleanupScope }}</p>
       <UsageFilters
-        mode="cleanup"
         v-model="localFilters"
         :model-options="cleanupModelOptions"
         v-model:startDate="localStartDate"
