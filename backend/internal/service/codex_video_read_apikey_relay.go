@@ -744,7 +744,8 @@ func (s *OpenAIGatewayService) forwardOpenAIAPIKeyVideoRead(
 		}
 	}
 
-	finalPayload, turnUsage, hasTurnUsage, _, parseErr := s.extractOpenAIVideoTurnResponseJSON(c, resp, account, rawRespBody, finalModel, nil, true)
+	// The upstream owns the uploaded file now; never replay as a client-only turn.
+	finalPayload, turnUsage, hasTurnUsage, _, parseErr := s.extractOpenAIVideoTurnResponseJSON(c, resp, account, rawRespBody, finalModel, nil, true, false)
 	billableResult := func(clientDisconnect bool) *OpenAIForwardResult {
 		if !hasTurnUsage || !openAIUsageHasBillableTokens(turnUsage) {
 			return nil

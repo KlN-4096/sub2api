@@ -15,6 +15,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/upstreamrecord"
 )
 
@@ -175,6 +176,10 @@ func (s *OpenAIGatewayService) recordOpenAIHTTP(account *Account, request *http.
 }
 
 func (s *OpenAIGatewayService) beginOpenAIRecording(ctx context.Context, account *Account, kind string) *upstreamrecord.Capture {
+	// Media staging is memory-only even when HTTP recording is enabled.
+	if openaivideo.File(ctx) != nil || openaivideo.SingleTurn(ctx) {
+		return nil
+	}
 	fresh := s.openAIRecordingAccount(ctx, account, false)
 	if fresh == nil {
 		return nil

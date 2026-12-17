@@ -27,13 +27,21 @@ func (s *OpenAIGatewayService) Forward(
 	account *Account,
 	body []byte,
 ) (result *OpenAIForwardResult, err error) {
-	if openaivideo.File(ctx) != nil {
-		return s.forwardOpenAICodexVideoRead(ctx, c, account, body)
-	}
 	// 网关池的 per-request 标记（openai_gwpool.go）：AttachRoute 往 sink 写，这里 publish 到结果上。
 	// 新增一条能打到 chatgpt.com 的转发入口时要照抄这两行。
 	ctx, gwpoolSink := withOpenAIGatewayPoolSink(ctx, c)
 	defer func() { gwpoolSink.publish(result) }()
+	if openaivideo.File(ctx) != nil || openaivideo.SingleTurn(ctx) {
+		return s.forwardOpenAICodexVideoRead(ctx, c, account, body)
+	}
+	if account != nil && account.Type == AccountTypeOAuth && bytes.Contains(body, []byte("video_read")) &&
+		account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityCodexVideoRead) &&
+		s.IsCodexVideoReadBridgeEnabled(ctx, account, getAPIKeyFromContext(c)) && !s.IsOpenAIOAuthRoutedToPlugin(account) {
+		body, err = openaivideo.WithoutPassiveTool(body)
+		if err != nil {
+			return nil, err
+		}
+	}
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if account.UsesOpenAIRawRelay() {

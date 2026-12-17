@@ -794,12 +794,12 @@ func TestViewEnforcesRemainingFrameBudgetDuringReadAndDecodeAndIdleTimeout(t *te
 			`{"isError":"yes","content":[]}`,
 			`{"content":["bad"]}`,
 		} {
-			_, _, errDecode := framesFromResult([]byte(badResult), 0, nil)
+			_, _, errDecode := mediaFromResult([]byte(badResult), 0, nil, false)
 			if errDecode == nil || errors.Is(errDecode, ErrNoVideoFrames) {
 				t.Fatalf("framesFromResult(%s) = %v, want non-ErrNoVideoFrames decode error", badResult, errDecode)
 			}
 		}
-		if _, _, errEmpty := framesFromResult([]byte(`{"content":[]}`), 0, nil); !errors.Is(errEmpty, ErrNoVideoFrames) {
+		if _, _, errEmpty := mediaFromResult([]byte(`{"content":[]}`), 0, nil, false); !errors.Is(errEmpty, ErrNoVideoFrames) {
 			t.Fatalf("framesFromResult(empty content array) = %v, want ErrNoVideoFrames", errEmpty)
 		}
 	})

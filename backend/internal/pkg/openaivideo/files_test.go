@@ -396,7 +396,6 @@ func TestUploadRejectsInvalidRequests(t *testing.T) {
 		{"extra field", append(videoParts(mp4), formPart{field: "expires_after", data: []byte("1")}), http.StatusBadRequest, "invalid_multipart"},
 		{"not mp4", videoParts([]byte("definitely not a video file at all")), http.StatusBadRequest, "invalid_file_format"},
 		{"truncated mp4", videoParts(truncated), http.StatusBadRequest, "invalid_file_format"},
-		{"audio only mp4", videoParts(fx["audio"]), http.StatusBadRequest, "invalid_file_format"},
 		{"missing moov", videoParts(noMoov), http.StatusBadRequest, "invalid_file_format"},
 	}
 	s := NewStore()

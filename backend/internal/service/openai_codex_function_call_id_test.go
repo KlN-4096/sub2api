@@ -250,6 +250,8 @@ func TestFilterCodexInput_PreservesVideoReadCallIDs(t *testing.T) {
 		return []any{
 			map[string]any{"type": "video_read_call", "id": "vrc_123", "call_id": "call_123", "execution": "client", "video_id": "checkout", "status": "completed"},
 			map[string]any{"type": "video_read_call_output", "call_id": "call_123", "execution": "client", "status": "completed", "output": "Media unavailable"},
+			map[string]any{"type": "video_metadata_call", "id": "vmc_meta", "call_id": "call_meta", "execution": "client", "video_id": "checkout"},
+			map[string]any{"type": "video_metadata_call_output", "call_id": "call_meta", "execution": "client", "output": map[string]any{"has_audio": true}},
 		}
 	}
 
@@ -260,7 +262,9 @@ func TestFilterCodexInput_PreservesVideoReadCallIDs(t *testing.T) {
 		{PreserveReferences: true, PreserveCallIDs: true},
 	} {
 		filtered := filterCodexInputWithOptions(newInput(), opts)
-		require.Len(t, filtered, 2)
+		require.Len(t, filtered, 4)
+		require.Equal(t, "call_meta", filtered[2].(map[string]any)["call_id"])
+		require.Equal(t, "call_meta", filtered[3].(map[string]any)["call_id"])
 		require.Equal(t, "call_123", filtered[0].(map[string]any)["call_id"], "video_read_call %+v", opts)
 		require.Equal(t, "call_123", filtered[1].(map[string]any)["call_id"], "video_read_call_output %+v", opts)
 		require.NotContains(t, filtered[0].(map[string]any), "name", "video_read_call %+v", opts)
