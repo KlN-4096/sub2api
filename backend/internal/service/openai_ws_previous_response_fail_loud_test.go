@@ -40,6 +40,10 @@ func startWSIngressTestServer(
 	svc *OpenAIGatewayService,
 	account *Account,
 ) (*httptest.Server, chan error) {
+	return startWSIngressTestServerWithPump(t, svc, account, false)
+}
+
+func startWSIngressTestServerWithPump(t *testing.T, svc *OpenAIGatewayService, account *Account, pump bool) (*httptest.Server, chan error) {
 	t.Helper()
 	serverErrCh := make(chan error, 1)
 	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +55,7 @@ func startWSIngressTestServer(
 			return
 		}
 		defer func() { _ = conn.CloseNow() }()
+		conn.SetReadLimit(ResolveOpenAIWSClientReadLimitBytes(svc.cfg))
 
 		rec := httptest.NewRecorder()
 		ginCtx, _ := gin.CreateTestContext(rec)
@@ -70,7 +75,15 @@ func startWSIngressTestServer(
 			serverErrCh <- errors.New("unsupported websocket client message type")
 			return
 		}
-		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "sk-test", firstMessage, nil)
+		ctx := r.Context()
+		var hooks *OpenAIWSIngressHooks
+		if pump {
+			client := StartGatewayPoolWSWaitClient(ctx, conn)
+			defer client.Close()
+			ctx = client.Context()
+			hooks = &OpenAIWSIngressHooks{ClientReadMessage: client.Read, ClientReadInterrupt: client.ReadInterrupt}
+		}
+		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(ctx, ginCtx, conn, account, "sk-test", firstMessage, hooks)
 	}))
 	t.Cleanup(wsServer.Close)
 	return wsServer, serverErrCh

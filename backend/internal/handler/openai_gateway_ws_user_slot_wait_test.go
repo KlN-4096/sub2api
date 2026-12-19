@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +25,10 @@ import (
 // the account slot is always free. The returned counter reports how many
 // messages reached the upstream.
 func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32) bool) (string, *atomic.Int32) {
+	return newOpenAIWSSlotTestServer(t, userSlotFree, func(int32) bool { return true }, nil)
+}
+
+func newOpenAIWSSlotTestServer(t *testing.T, userSlotFree, accountSlotFree func(int32) bool, bridge service.HTTPUpstream) (string, *atomic.Int32) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -68,6 +73,9 @@ func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32
 		},
 	}}
 
+	if bridge != nil {
+		accounts[0].Extra["openai_apikey_responses_websockets_v2_mode"] = service.OpenAIWSIngressModeHTTPBridge
+	}
 	cfg := &config.Config{}
 	cfg.RunMode = config.RunModeSimple
 	cfg.Default.RateMultiplier = 1
@@ -80,31 +88,36 @@ func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32
 	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+	cfg.Gateway.Scheduling.FallbackMaxWaiting = 3
+	cfg.Gateway.Scheduling.FallbackWaitTimeout = 2 * time.Second
+	cfg.Gateway.Scheduling.StickySessionMaxWaiting = 3
+	cfg.Gateway.Scheduling.StickySessionWaitTimeout = 2 * time.Second
 
 	accountRepo := &openAIWSFailoverHandlerAccountRepoStub{accounts: accounts}
 	rateLimitSvc := service.NewRateLimitService(accountRepo, nil, cfg, nil, nil)
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCacheSvc.Stop)
-	gatewaySvc := service.NewOpenAIGatewayService(
-		accountRepo, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
-		service.NewBillingService(cfg, nil), rateLimitSvc, billingCacheSvc, nil,
-		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
-	)
-
-	var userAttempts atomic.Int32
+	var userAttempts, accountAttempts atomic.Int32
 	cache := &concurrencyCacheMock{
 		acquireUserSlotFn: func(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
 			return userSlotFree(userAttempts.Add(1)), nil
 		},
 		acquireAccountSlotFn: func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
-			return true, nil
+			return accountSlotFree(accountAttempts.Add(1)), nil
 		},
 	}
+	concurrency := service.NewConcurrencyService(cache)
+	gatewaySvc := service.NewOpenAIGatewayService(
+		accountRepo, nil, nil, nil, nil, nil, nil, cfg, nil, concurrency,
+		service.NewBillingService(cfg, nil), rateLimitSvc, billingCacheSvc, bridge,
+		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+	)
 	h := &OpenAIGatewayHandler{
+		cfg:                 cfg,
 		gatewayService:      gatewaySvc,
 		billingCacheService: billingCacheSvc,
 		apiKeyService:       &service.APIKeyService{},
-		concurrencyHelper:   NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second),
+		concurrencyHelper:   NewConcurrencyHelper(concurrency, SSEPingFormatNone, time.Second),
 		maxAccountSwitches:  1,
 	}
 
@@ -172,6 +185,292 @@ func TestOpenAIResponsesWebSocket_WaitsForUserSlotOnEveryTurn(t *testing.T) {
 	require.Equal(t, "resp_slot_wait_2", gjson.GetBytes(event, "response.id").String())
 
 	require.Equal(t, int32(2), upstreamMessages.Load())
+}
+
+func TestOpenAIResponsesWebSocket_AccountSlotTransientBusy(t *testing.T) {
+	for _, busy := range []int32{1, 2} {
+		t.Run(fmt.Sprint(busy), func(t *testing.T) {
+			var attempts atomic.Int32
+			url, messages := newOpenAIWSSlotTestServer(t, func(int32) bool { return true }, func(n int32) bool {
+				attempts.Store(n)
+				if busy == 1 {
+					return n > 2
+				}
+				return n != busy
+			}, nil)
+			conn := dialOpenAIWSUserSlotTestClient(t, url)
+			for _, frame := range []string{
+				`{"type":"response.create","model":"gpt-5.1","input":"first"}`,
+				`{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_slot_wait_1","input":"second"}`,
+			} {
+				writeOpenAIWSUserSlotTestMessage(t, conn, frame)
+				event, err := readOpenAIWSUserSlotTestEvent(conn)
+				require.NoError(t, err)
+				require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
+			}
+			require.Equal(t, int32(2), messages.Load())
+			require.GreaterOrEqual(t, attempts.Load(), int32(3))
+		})
+	}
+}
+
+func TestWSAccountSlotBridgeDisconnect(t *testing.T) {
+	up := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}}
+	var attempts atomic.Int32
+	url, _ := newOpenAIWSSlotTestServer(t, func(int32) bool { return true }, func(n int32) bool {
+		attempts.Store(n)
+		return n == 1
+	}, up)
+	conn := dialOpenAIWSUserSlotTestClient(t, url)
+	writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","input":"seed"}`)
+	event, err := readOpenAIWSUserSlotTestEvent(conn)
+	require.NoError(t, err)
+	require.Equal(t, "resp_f1_replayed", gjson.GetBytes(event, "response.id").String())
+	writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_f1_replayed","input":"next"}`)
+	require.Eventually(t, func() bool { return attempts.Load() >= 3 }, time.Second, 10*time.Millisecond)
+	require.NoError(t, conn.CloseNow())
+	before := attempts.Load()
+	require.Never(t, func() bool { return attempts.Load() > before }, 450*time.Millisecond, 10*time.Millisecond)
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	require.Equal(t, 1, up.calls[9951])
+}
+
+func TestWSAccountSlotBridgeDisconnectDuringFirstUserWait(t *testing.T) {
+	up := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}}
+	var attempts atomic.Int32
+	url, _ := newOpenAIWSSlotTestServer(t, func(n int32) bool {
+		attempts.Store(n)
+		return n >= 4
+	}, func(int32) bool { return true }, up)
+	conn := dialOpenAIWSUserSlotTestClient(t, url)
+	writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","input":"seed"}`)
+	require.Eventually(t, func() bool { return attempts.Load() > 0 }, time.Second, time.Millisecond)
+	require.NoError(t, conn.CloseNow())
+	before := attempts.Load()
+	require.Never(t, func() bool { return attempts.Load() > before }, 450*time.Millisecond, 10*time.Millisecond)
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	require.Empty(t, up.calls)
+}
+
+func TestWSAccountSlotBridgeBusyTurnKeepsSocket(t *testing.T) {
+	for _, kind := range []string{"account", "user"} {
+		t.Run(kind, func(t *testing.T) {
+			previousWait := openAIWSUserSlotWait
+			openAIWSUserSlotWait = 300 * time.Millisecond
+			t.Cleanup(func() { openAIWSUserSlotWait = previousWait })
+			up := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}}
+			var busy atomic.Bool
+			url, _ := newOpenAIWSSlotTestServer(t,
+				func(int32) bool { return kind != "user" || !busy.Load() },
+				func(int32) bool { return kind != "account" || !busy.Load() }, up)
+			conn := dialOpenAIWSUserSlotTestClient(t, url)
+			writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","input":"seed"}`)
+			event, err := readOpenAIWSUserSlotTestEvent(conn)
+			require.NoError(t, err)
+			require.Equal(t, "resp_f1_replayed", gjson.GetBytes(event, "response.id").String())
+			busy.Store(true)
+			writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_f1_replayed","input":"not-admitted"}`)
+			event, err = readOpenAIWSUserSlotTestEvent(conn)
+			require.NoError(t, err, "a busy turn must not force the socket closed")
+			require.Equal(t, "error", gjson.GetBytes(event, "type").String())
+			require.Equal(t, int64(429), gjson.GetBytes(event, "status").Int())
+			busy.Store(false)
+			writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_f1_replayed","input":"retry-delta"}`)
+			event, err = readOpenAIWSUserSlotTestEvent(conn)
+			require.NoError(t, err)
+			require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
+			up.mu.Lock()
+			defer up.mu.Unlock()
+			require.Len(t, up.bodies[9951], 2)
+			last := string(up.bodies[9951][1])
+			require.Contains(t, last, "seed")
+			require.Contains(t, last, "retry-delta")
+			require.NotContains(t, last, "not-admitted")
+		})
+	}
+}
+
+func TestWSAccountSlotQueue(t *testing.T) {
+	for _, tc := range []string{"available", "cancel", "timeout", "cancel_after_acquire"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var attempts int
+			cache := &concurrencyCacheMock{acquireAccountSlotFn: func(_ context.Context, id int64, limit int, _ string) (bool, error) {
+				require.Equal(t, int64(11), id)
+				require.Equal(t, 2, limit)
+				attempts++
+				if attempts == 1 {
+					if tc == "cancel" {
+						cancel()
+					}
+					return false, nil
+				}
+				if tc == "cancel_after_acquire" {
+					cancel()
+				}
+				return true, nil
+			}}
+			h := &OpenAIGatewayHandler{concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second)}
+			plan := &service.AccountWaitPlan{MaxWaiting: 2, Timeout: time.Second}
+			if tc == "timeout" {
+				plan.Timeout = time.Millisecond
+			}
+			held := true
+			user := func() { held = false }
+			release, ok, err := h.acquireWSAccountPair(ctx, &service.Account{ID: 11}, 2, plan, &user, func(context.Context) (func(), bool, error) {
+				require.False(t, held, "queued turn kept the user slot")
+				return func() {}, true, nil
+			})
+			require.False(t, held)
+			if user != nil {
+				user()
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc == "available", ok)
+			require.Zero(t, atomic.LoadInt32(&cache.accountWaiting))
+			if ok {
+				release()
+			} else {
+				require.Nil(t, release)
+			}
+			if tc == "available" || tc == "cancel_after_acquire" {
+				require.Equal(t, int32(1), atomic.LoadInt32(&cache.releaseAccountCalled))
+			} else {
+				require.Equal(t, 1, attempts)
+			}
+		})
+	}
+}
+
+func TestWSAccountSlotReleaseWake(t *testing.T) {
+	var w wsAccountWaiters
+	first, removeFirst := w.enqueue(11)
+	second, removeSecond := w.enqueue(11)
+	other, removeOther := w.enqueue(12)
+	w.onRelease(11, func() {})()
+	require.Len(t, first, 1)
+	require.Empty(t, second)
+	require.Empty(t, other)
+	w.onRelease(11, func() {})()
+	require.Len(t, second, 1)
+	removeFirst()
+	removeOther()
+	removeSecond()
+	require.Empty(t, w.queues)
+}
+
+func TestWSAccountSlotDoesNotPenalizeHealthyAccount(t *testing.T) {
+	local := service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy", service.ErrOpenAIWSLocalCapacity)
+	require.False(t, shouldReportOpenAIWSProxyAccountFailure(fmt.Errorf("turn 2: %w", local)))
+	upstream := service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "upstream busy", nil)
+	require.True(t, shouldReportOpenAIWSProxyAccountFailure(upstream))
+}
+
+func TestWSAccountSlotReleasesAccountWhileUserBusy(t *testing.T) {
+	attempts := 0
+	cache := &concurrencyCacheMock{acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) {
+		attempts++
+		return attempts > 1, nil
+	}}
+	h := &OpenAIGatewayHandler{concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second)}
+	var userReleased atomic.Int32
+	user := func() { userReleased.Add(1) }
+	plan := &service.AccountWaitPlan{MaxWaiting: 2, Timeout: time.Second}
+	release, ok, err := h.acquireWSAccountPair(t.Context(), &service.Account{ID: 1}, 1, plan, &user, func(context.Context) (func(), bool, error) {
+		if attempts == 2 {
+			return nil, false, nil
+		}
+		require.Equal(t, int32(1), atomic.LoadInt32(&cache.releaseAccountCalled))
+		return func() { userReleased.Add(1) }, true, nil
+	})
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, int32(1), userReleased.Load())
+	user()
+	release()
+	require.Equal(t, int32(2), userReleased.Load())
+	require.Equal(t, int32(2), atomic.LoadInt32(&cache.releaseAccountCalled))
+	require.Zero(t, atomic.LoadInt32(&cache.accountWaiting))
+	require.Empty(t, h.wsWaiters.queues)
+}
+
+func TestWSAccountSlotContention(t *testing.T) {
+	const workers, limit = 32, 3
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var inUse, users, active atomic.Int32
+	// Saturate the account, then let the queued workers share three slots.
+	inUse.Store(limit)
+	cache := &concurrencyCacheMock{
+		acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) {
+			for {
+				n := inUse.Load()
+				if n >= limit {
+					return false, nil
+				}
+				if inUse.CompareAndSwap(n, n+1) {
+					return true, nil
+				}
+			}
+		},
+		releaseAccountSlotFn: func(context.Context, int64, string) error {
+			inUse.Add(-1)
+			return nil
+		},
+	}
+	h := &OpenAIGatewayHandler{concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second)}
+	plan := &service.AccountWaitPlan{MaxWaiting: workers, Timeout: 4 * time.Second}
+	var wg sync.WaitGroup
+	var finished atomic.Int32
+	for range workers {
+		wg.Go(func() {
+			users.Add(1)
+			drop := func() { users.Add(-1) }
+			user := drop
+			release, ok, err := h.acquireWSAccountPair(ctx, &service.Account{ID: 11}, limit, plan, &user, func(context.Context) (func(), bool, error) {
+				users.Add(1)
+				return drop, true, nil
+			})
+			if err != nil || !ok {
+				if user != nil {
+					user()
+				}
+				t.Errorf("failed to acquire pair: acquired=%t err=%v", ok, err)
+				return
+			}
+			defer h.wsWaiters.onRelease(11, release)()
+			if user == nil {
+				t.Error("slot granted without user capacity")
+				return
+			}
+			defer user()
+			if n := active.Add(1); n > limit {
+				t.Errorf("concurrency exceeded: %d", n)
+			}
+			defer active.Add(-1)
+			finished.Add(1)
+		})
+	}
+	t.Cleanup(wg.Wait)
+	require.Eventually(t, func() bool {
+		h.wsWaiters.mu.Lock()
+		defer h.wsWaiters.mu.Unlock()
+		return len(h.wsWaiters.queues[11]) == workers
+	}, time.Second, time.Millisecond)
+	require.Zero(t, users.Load(), "queued workers cannot hoard user slots")
+	for range limit {
+		h.wsWaiters.onRelease(11, func() { inUse.Add(-1) })()
+	}
+	wg.Wait()
+	require.Equal(t, int32(workers), finished.Load())
+	require.Zero(t, active.Load())
+	require.Zero(t, inUse.Load())
+	require.Zero(t, users.Load())
+	require.Zero(t, atomic.LoadInt32(&cache.accountWaiting))
+	require.Empty(t, h.wsWaiters.queues)
 }
 
 func TestOpenAIResponsesWebSocket_ClosesWhenUserSlotWaitTimesOut(t *testing.T) {
