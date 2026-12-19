@@ -29,7 +29,8 @@ func TestOpenAIWSHTTPBridgeRejectsUnresolvedPreviousResponseID(t *testing.T) {
 	}{
 		{name: "fresh_connection"},
 		{name: "mismatching_parent", priorPayload: `{"input":[{"role":"user","content":"first"}]}`, terminal: "response.completed", responseID: "resp_other"},
-		{name: "empty_history", priorPayload: `{}`, terminal: "response.completed", responseID: "resp_parent"},
+		{name: "empty_history", priorPayload: `{"input":[]}`, terminal: "error", responseID: "resp_parent"},
+		{name: "prompt_only", priorPayload: `{"prompt":{"id":"pmpt_test"}}`, terminal: "response.completed", responseID: "resp_parent"},
 		{name: "missing_response_id", priorPayload: `{"input":[{"role":"user","content":"first"}]}`, terminal: "response.completed"},
 		{name: "failed_parent", priorPayload: `{"input":[{"role":"user","content":"first"}]}`, terminal: "response.failed", responseID: "resp_parent"},
 	} {
@@ -89,11 +90,10 @@ func TestOpenAIWSHTTPBridgeRejectsUnresolvedPreviousResponseID(t *testing.T) {
 			defer func() { _ = client.CloseNow() }()
 			priorTurns := 0
 			if tc.priorPayload != "" {
-				priorTurns = 1
-				priorFrame := `{"type":"response.create","model":"gpt-6.1-sol",` + strings.TrimPrefix(tc.priorPayload, "{")
-				if tc.priorPayload == `{}` {
-					priorFrame = `{"type":"response.create","model":"gpt-6.1-sol"}`
+				if tc.terminal != "error" {
+					priorTurns = 1
 				}
+				priorFrame := `{"type":"response.create","model":"gpt-6.1-sol",` + strings.TrimPrefix(tc.priorPayload, "{")
 				require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(priorFrame)))
 				_, event, err := client.Read(ctx)
 				require.NoError(t, err)
@@ -186,5 +186,6 @@ func TestOpenAIWSHTTPBridgeRejectsUnresolvedPreviousResponseID(t *testing.T) {
 		posts, status = runTurn1(`{"type":"response.create","model":"gpt-6.1-sol","previous_response_id":"resp_bound","input":[{"role":"user","content":"delta"}]}`)
 		require.Equal(t, coderws.StatusNormalClosure, status)
 		require.Equal(t, 1, posts)
+		require.Equal(t, "resp_bound", gjson.GetBytes(upstream.bodies[0], "previous_response_id").String())
 	})
 }

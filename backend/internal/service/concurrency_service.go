@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	randv2 "math/rand/v2"
 	"os"
 	"strconv"
 	"sync"
@@ -137,8 +138,8 @@ func (l *OpenAIWSIngressLease) refreshLoop() {
 	if l == nil || l.cache == nil {
 		return
 	}
-	ticker := time.NewTicker(openAIWSIngressLeaseRefreshInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(wsLeaseRefreshDelay(false, openAIWSIngressLeaseTTL))
+	defer timer.Stop()
 	lastConfirmedAt := time.Now()
 	for {
 		select {
@@ -146,15 +147,26 @@ func (l *OpenAIWSIngressLease) refreshLoop() {
 			return
 		case <-l.stopCh:
 			return
-		case <-ticker.C:
-			var lost bool
-			lastConfirmedAt, lost = l.refresh(lastConfirmedAt)
+		case <-timer.C:
+			confirmed, lost := l.refresh(lastConfirmedAt)
 			if lost {
 				l.cancel(ErrOpenAIWSIngressLeaseLost)
 				return
 			}
+			timer.Reset(wsLeaseRefreshDelay(confirmed.Equal(lastConfirmedAt), time.Until(confirmed.Add(openAIWSIngressLeaseTTL))))
+			lastConfirmedAt = confirmed
 		}
 	}
+}
+
+// Spread connections opened in a burst. Retry a transient cache failure
+// sooner, without extending the TTL or recreating missing lease members.
+func wsLeaseRefreshDelay(retry bool, remaining time.Duration) time.Duration {
+	interval := openAIWSIngressLeaseRefreshInterval
+	if retry {
+		interval = 2 * openAIWSIngressLeaseOperationTO
+	}
+	return min(remaining, interval-randv2.N(interval/4))
 }
 
 // refresh confirms the lease is still owned. A missing member is an immediate
