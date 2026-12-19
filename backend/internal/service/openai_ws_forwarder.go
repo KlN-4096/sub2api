@@ -83,6 +83,9 @@ func wrapOpenAIWSFallback(reason string, err error) error {
 	return &openAIWSFallbackError{Reason: strings.TrimSpace(reason), Err: err}
 }
 
+// ErrOpenAIWSLocalCapacity means this turn never reached the upstream.
+var ErrOpenAIWSLocalCapacity = errors.New("local websocket turn capacity unavailable")
+
 // OpenAIWSClientCloseError 表示应以指定 WebSocket close code 主动关闭客户端连接的错误。
 type OpenAIWSClientCloseError struct {
 	statusCode coderws.StatusCode
@@ -248,8 +251,10 @@ type OpenAIWSIngressHooks struct {
 	// adds its independent cancellation signal. Downstream writes bind to it
 	// so shutdown and disconnect cancellation remain direct during lease loss.
 	ClientLifecycleContext context.Context
-	// Opt-in ticket waits keep a reader alive even before upstream headers.
+	// A single reader can span admission, upstream requests and failover.
 	ClientReadMessage func(context.Context, time.Duration) (coderws.MessageType, []byte, error)
+	// Only the active bridge watches interrupts, without consuming the next create.
+	ClientReadInterrupt func(context.Context) ([]byte, error)
 	// InitialRequestModel is the client-facing model from the first frame,
 	// before channel or account mapping. Ingress modes preserve it for usage
 	// attribution while MapRequestModel determines the upstream model.

@@ -670,10 +670,11 @@ func (c *openAIWSClientFrameConn) ReadFrame(ctx context.Context) (coderws.Messag
 	if c.controlCtx != nil {
 		controlCtx = c.controlCtx
 	}
+	var read func() (coderws.MessageType, []byte, error)
 	if c.readClient != nil {
-		// The session read pump already owns the socket, including after a
-		// pool attempt hands this connection to a passthrough account.
-		return c.readClient(controlCtx, 0)
+		// A queued handshake can hand a reader to passthrough. Keep the
+		// idle timer tied to terminal events, never to an active request.
+		read = func() (coderws.MessageType, []byte, error) { return c.readClient(ctx, 0) }
 	}
 	msgType, payload, err := readOpenAIWSClientMessageWithTimeoutStart(
 		controlCtx,
@@ -683,6 +684,7 @@ func (c *openAIWSClientFrameConn) ReadFrame(ctx context.Context) (coderws.Messag
 		"websocket idle timeout",
 		c.interTurnStarted,
 		func() bool { return c.waitingForNextTurn.Load() },
+		read,
 	)
 	return msgType, payload, err
 }

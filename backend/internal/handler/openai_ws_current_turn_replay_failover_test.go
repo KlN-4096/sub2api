@@ -64,6 +64,14 @@ func (u *wsReplayFailoverUpstream) DoWithTLS(req *http.Request, proxyURL string,
 }
 
 func TestOpenAIResponsesWebSocket_CurrentTurnReplayAfterContinuationIsNotRejected(t *testing.T) {
+	testWSContinuationFailover(t, true)
+}
+
+func TestOpenAIResponsesWebSocket_NoPartialReplayOfRemoteParent(t *testing.T) {
+	testWSContinuationFailover(t, false)
+}
+
+func testWSContinuationFailover(t *testing.T, replaceHistory bool) {
 	gin.SetMode(gin.TestMode)
 	upstream := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}}
 
@@ -188,9 +196,22 @@ func TestOpenAIResponsesWebSocket_CurrentTurnReplayAfterContinuationIsNotRejecte
 	require.NoError(t, err)
 	require.Equal(t, "resp_f1_turn1", gjson.GetBytes(msg, "response.id").String(), string(msg))
 
-	// Turn 2 fails on 9921 with 429 -> current-turn failover replay on 9922.
-	write(c2, `{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_f1_turn1","input":[{"type":"message","role":"user","content":"turn2"}]}`)
+	// A new full input can move to another account. An opaque cross-connection
+	// parent cannot: its seed is only available at the original provider.
+	if replaceHistory {
+		write(c2, `{"type":"response.create","model":"gpt-5.1","input":[{"type":"message","role":"user","content":"seed"},{"type":"message","role":"user","content":"turn1"},{"type":"message","role":"user","content":"turn2"}]}`)
+	} else {
+		write(c2, `{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_f1_turn1","input":[{"type":"message","role":"user","content":"turn2"}]}`)
+	}
 	msg, err = readUntilTerminal(c2)
+	if !replaceHistory {
+		require.Equal(t, coderws.StatusTryAgainLater, coderws.CloseStatus(err))
+		upstream.mu.Lock()
+		defer upstream.mu.Unlock()
+		require.Empty(t, upstream.bodies[9922])
+		require.Equal(t, "resp_f1_turn1", gjson.GetBytes(upstream.bodies[9921][2], "previous_response_id").String())
+		return
+	}
 	require.NoError(t, err, "connection closed instead of replaying on replacement account")
 	require.Equal(t, "response.completed", gjson.GetBytes(msg, "type").String(), string(msg))
 	require.Equal(t, "resp_f1_replayed", gjson.GetBytes(msg, "response.id").String())
@@ -198,5 +219,6 @@ func TestOpenAIResponsesWebSocket_CurrentTurnReplayAfterContinuationIsNotRejecte
 	upstream.mu.Lock()
 	defer upstream.mu.Unlock()
 	require.Len(t, upstream.bodies[9922], 1)
+	require.Contains(t, string(upstream.bodies[9922][0]), "seed")
 	require.False(t, gjson.GetBytes(upstream.bodies[9922][0], "previous_response_id").Exists())
 }

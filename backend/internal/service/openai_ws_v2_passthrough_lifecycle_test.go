@@ -624,6 +624,39 @@ func TestPassthroughLifecycle_CompletedTurnStartsInterTurnIdle(t *testing.T) {
 	}
 }
 
+func TestPassthroughLifecycle_QueuedHandshakePreservesInterTurnIdle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	upstream := newStagedPassthroughConn()
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_queued","model":"gpt-5.1","output":[]}}`)
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		pump := StartGatewayPoolWSWaitClient(ctx, conn)
+		defer pump.Close()
+		_, first, err := pump.Read(ctx, time.Second)
+		if err != nil {
+			return
+		}
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = r.WithContext(pump.Context())
+		_ = svc.ProxyResponsesWebSocketFromClient(pump.Context(), c, conn, passthroughLifecycleAccount(), "sk-test", first,
+			&OpenAIWSIngressHooks{ClientReadMessage: pump.Read})
+	}))
+	defer server.Close()
+	conn := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = conn.CloseNow() }()
+	event, err := readPassthroughLifecycleFrame(t, conn, 3*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
+	_, err = readPassthroughLifecycleFrame(t, conn, 3*time.Second)
+	require.Equal(t, coderws.StatusNormalClosure, coderws.CloseStatus(err), "%v", err)
+	require.ErrorContains(t, err, "websocket idle timeout")
+}
+
 func TestPassthroughLifecycle_ActiveTurnInactivityUsesReadTimeout(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	controlCtx, cancelControl := context.WithCancelCause(context.Background())
