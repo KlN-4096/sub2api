@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -840,6 +841,92 @@ func TestPassthroughLifecycle_TerminalSwitchesToInterTurnIdleTimeout(t *testing.
 		require.Equal(t, "websocket idle timeout", closeErr.Reason())
 	case <-time.After(3 * time.Second):
 		t.Fatal("passthrough terminal turn did not use inter-turn idle timeout")
+	}
+}
+
+func TestPassthroughCompactionDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		upstream := newStagedPassthroughConn()
+		conn := &openAIWSPassthroughFirstOutputFrameConn{
+			inner: upstream,
+			resolveDeadline: func([]byte) openAIWSPassthroughFirstOutputDeadline {
+				return openAIWSPassthroughFirstOutputDeadline{timeout: time.Minute}
+			},
+			activeReadTimeout: 15 * time.Minute,
+			deadlineChanged:   make(chan struct{}, 1),
+		}
+		require.NoError(t, conn.WriteFrame(t.Context(), coderws.MessageText, []byte(`{"type":"response.create"}`)))
+		send := func(event string) {
+			t.Helper()
+			upstream.Send(event)
+			_, got, err := conn.ReadFrame(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, event, string(got))
+		}
+		send(`{"type":"response.created","response":{"id":"resp_compact"}}`)
+		time.Sleep(3 * time.Second)
+		send(`{"type":"response.output_item.added","item":{"type":"compaction"}}`)
+		const progress = `{"type":"response.compaction.compacting"}`
+		send(progress)
+		time.Sleep(30 * time.Second)
+		send(progress)
+		lastProgress := time.Now()
+		time.Sleep(20 * time.Second)
+		send(`{"type":"response.in_progress"}`)
+		send(`{"type":"codex.rate_limits"}`)
+		send(`{"type":"response.compaction.pending"}`)
+		conn.observeUpstreamActivity(coderws.MessageBinary, []byte(progress))
+
+		_, _, err := conn.ReadFrame(t.Context())
+		require.ErrorIs(t, err, errOpenAIWSPassthroughFirstOutputTimeout)
+		require.Equal(t, time.Minute, time.Since(lastProgress), "only compaction progress should renew the first-output budget")
+	})
+}
+
+func TestPassthroughLifecycle_CompactionKeepsConnectionForNextTurn(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := newStagedPassthroughConn()
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	server, serverErr := startPassthroughLifecycleServer(t, t.Context(), svc, passthroughLifecycleAccount())
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = client.CloseNow() }()
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+	relay := func(event string) {
+		t.Helper()
+		upstream.Send(event)
+		frame, err := readPassthroughLifecycleFrame(t, client, 3*time.Second)
+		require.NoError(t, err)
+		require.JSONEq(t, event, string(frame))
+	}
+	next := func(previous string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		request := fmt.Sprintf(`{"type":"response.create","model":"gpt-5.1","previous_response_id":%q}`, previous)
+		require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(request)))
+		frame := requirePassthroughUpstreamWrite(t, upstream, time.Second)
+		require.Equal(t, previous, gjson.GetBytes(frame, "previous_response_id").String())
+	}
+
+	relay(`{"type":"response.completed","response":{"id":"resp_before","model":"gpt-5.1"}}`)
+	next("resp_before")
+	relay(`{"type":"response.created","response":{"id":"resp_compact"}}`)
+	relay(`{"type":"response.output_item.added","item":{"type":"compaction"}}`)
+	// Scale the observed 30s cadence / 60s first-output budget to 500ms / 1s.
+	for range 4 {
+		relay(`{"type":"response.compaction.compacting"}`)
+		time.Sleep(500 * time.Millisecond)
+	}
+	relay(`{"type":"response.output_item.done","item":{"type":"compaction","encrypted_content":"test"}}`)
+	relay(`{"type":"response.completed","response":{"id":"resp_compact","model":"gpt-5.1"}}`)
+	next("resp_compact")
+	relay(`{"type":"response.completed","response":{"id":"resp_after","model":"gpt-5.1"}}`)
+	require.NoError(t, client.Close(coderws.StatusNormalClosure, "done"))
+	select {
+	case <-serverErr:
+	case <-time.After(3 * time.Second):
+		t.Fatal("passthrough did not exit after compaction")
 	}
 }
 
