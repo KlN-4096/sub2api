@@ -139,7 +139,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 ) (*OpenAIForwardResult, error) {
 	requestedModel := reqModel
 	upstreamPassthroughModel := ""
-	if isOpenAIResponsesCompactPath(c) {
+	compat := openAIResponsesCompatibilityOptions{
+		Config:               s.cfg,
+		Compact:              isOpenAIResponsesCompactPath(c),
+		PreserveCodexOptions: codexDeviceWireProfileEnabled(c, account) && isCodexResponsesOptionsPath(c),
+	}
+	if compat.Compact {
 		compactMappedModel := s.resolveOpenAICompactFallbackModel(account, reqModel)
 		if compactMappedModel != "" && compactMappedModel != reqModel {
 			nextBody, setErr := sjson.SetBytes(body, "model", compactMappedModel)
@@ -161,7 +166,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			body = nextBody
 		}
 
-		normalizedBody, normalized, err := normalizeOpenAIPassthroughOAuthBody(body, isOpenAIResponsesCompactPath(c))
+		normalizedBody, normalized, err := normalizeOpenAIPassthroughOAuthBodyWithOptions(body, compat)
 		if err != nil {
 			return nil, err
 		}
@@ -171,7 +176,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		// 上游 ChatGPT internal API 要求 stream=true，但下游响应形态必须遵循
 		// 客户端原始的 stream 标志：stream=false 时由非流式分支把上游 SSE
 		// 聚合为单个 JSON（#7978）。compact 请求始终为非流式。
-		if isOpenAIResponsesCompactPath(c) {
+		if compat.Compact {
 			reqStream = false
 		}
 
@@ -181,7 +186,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		// compact 请求会带着另一套按客户端原值派生的设备身份出站。
 		// 与非透传路径同一处理（openai_gateway_forward.go 的 isCompactRequest 分支）。
 		var fpIDs *codexFingerprintIDs
-		if isOpenAIResponsesCompactPath(c) {
+		if compat.Compact {
 			fpIDs = resolveCodexFingerprintIDsFromRequest(c, account, nil)
 		} else {
 			fpIDs = resolveCodexFingerprintIDsWithBody(c, account, nil, gjson.GetBytes(body, "client_metadata"))
@@ -189,7 +194,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		// handler 的 compact 白名单已放行 prompt_cache_key（真实 CompactionInput 带它）。
 		// 投影未开的账号维持既有出站形态：删掉。开启时交给紧随其后的 namespace 处理，
 		// 与非透传的 applyCodexCompactPromptCacheKey 同语义。
-		if isOpenAIResponsesCompactPath(c) {
+		if compat.Compact {
 			if stripped, changed := stripCodexCompactPromptCacheKeyWhenProfileOff(c, account, body); changed {
 				body = stripped
 			}
@@ -205,7 +210,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		// 一次性解析收敛 ID：请求体 client_metadata 在此改写（raw 字节外科
 		// 手术，透传热路径禁全量 Unmarshal），出站头改写由请求构造器读取
 		// context 中的同一份 IDs 完成（turn_id 等随机字段两侧必须一致）。
-		if !isOpenAIResponsesCompactPath(c) && fpIDs != nil {
+		if !compat.Compact && fpIDs != nil {
 			fpBody, fpChanged, fpErr := applyCodexFingerprintClientMetadataRaw(body, fpIDs)
 			if fpErr != nil {
 				return nil, fpErr
@@ -222,12 +227,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		stageCodexConvergenceBodyIdentityRaw(c, codexAccountIdentitySource(c, account), body)
 	}
 	if account != nil && account.IsOpenAI() {
-		responsesLite := isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader)) || isOpenAIResponsesLiteWebSocketPayload(body)
-		normalizedBody, normalized, normalizeErr := normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{
-			Config:        s.cfg,
-			ResponsesLite: responsesLite,
-			Compact:       isOpenAIResponsesCompactPath(c),
-		})
+		compat.ResponsesLite = isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader)) || isOpenAIResponsesLiteWebSocketPayload(body)
+		normalizedBody, normalized, normalizeErr := normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, compat)
 		if normalizeErr != nil {
 			return nil, fmt.Errorf("normalize passthrough Responses compatibility: %w", normalizeErr)
 		}
@@ -247,7 +248,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	}
 
 	if account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
-		!isOpenAIResponsesCompactPath(c) && needsOpenAIResponsesClientToolAdaptation(body) {
+		!compat.Compact && needsOpenAIResponsesClientToolAdaptation(body) {
 		adaptedBody, mapping, adaptErr := adaptOpenAIResponsesClientTools(body)
 		if adaptErr != nil {
 			return nil, adaptErr

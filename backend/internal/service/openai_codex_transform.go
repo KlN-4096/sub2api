@@ -104,6 +104,7 @@ type codexOAuthTransformOptions struct {
 	SkipDefaultInstructions             bool
 	PreserveToolCallIDs                 bool
 	PreserveUpstreamCallIDs             bool
+	PreserveCodexOptions                bool
 	OmitPromotedSystemMessagesFromInput bool
 	// ResponsesLite selects where an injected hosted tool is declared.
 	ResponsesLite bool
@@ -161,6 +162,8 @@ const (
 	codexImageGenerationBridgeText         = codexImageGenerationBridgeMarker + "\nWhen the user asks for raster image generation or editing, use the OpenAI Responses native `image_generation` tool attached to this request. The local Codex client may not expose an `image_gen` namespace, but that does not mean image generation is unavailable. Do not ask the user to switch to CLI fallback solely because `image_gen` is absent.\n</codex-image-generation>"
 )
 
+// Removed by default. Only the explicitly supported Codex Responses options
+// below can survive this filter; Chat Completions options are not interchangeable.
 var openAIChatGPTInternalUnsupportedFields = []string{
 	"chat_template_kwargs",
 	"user",
@@ -180,6 +183,28 @@ var openAICodexOAuthUnsupportedFields = append([]string{
 	"frequency_penalty",
 	"presence_penalty",
 }, openAIChatGPTInternalUnsupportedFields...)
+
+// rust-v0.179.0: codex-api/src/common.rs and protocol/src/turn_input.rs.
+// Do not invent defaults or pass arbitrary child fields to the Codex endpoint.
+func codexResponseOptionKey(field string) string {
+	switch field {
+	case "prompt_cache_options":
+		return "ttl"
+	case "stream_options":
+		return "reasoning_summary_delivery"
+	}
+	return ""
+}
+
+func validCodexResponseOption(key, value string) bool {
+	switch key {
+	case "ttl":
+		return value == "30m" || value == "12h"
+	case "reasoning_summary_delivery":
+		return value == "sequential_cutoff"
+	}
+	return false
+}
 
 func applyCodexOAuthTransform(reqBody map[string]any, isCodexCLI bool, isCompact bool) codexTransformResult {
 	return applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
@@ -237,11 +262,25 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 	}
 
 	// Strip parameters unsupported by ChatGPT internal Codex endpoint.
-	for _, key := range openAICodexOAuthUnsupportedFields {
-		if _, ok := reqBody[key]; ok {
-			delete(reqBody, key)
-			result.Modified = true
+	for _, field := range openAICodexOAuthUnsupportedFields {
+		raw, ok := reqBody[field]
+		if !ok {
+			continue
 		}
+		if opts.PreserveCodexOptions && !opts.IsCompact {
+			key := codexResponseOptionKey(field)
+			obj, _ := raw.(map[string]any)
+			value, _ := obj[key].(string)
+			if validCodexResponseOption(key, value) {
+				if len(obj) != 1 {
+					reqBody[field] = map[string]any{key: value}
+					result.Modified = true
+				}
+				continue
+			}
+		}
+		delete(reqBody, field)
+		result.Modified = true
 	}
 
 	// 请求带 reasoning 时补齐 include:["reasoning.encrypted_content"]，与真实 Codex 对齐
