@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/upstreamrecord"
 	coderws "github.com/coder/websocket"
@@ -49,6 +50,7 @@ func (s *OpenAIGatewayService) dialRecordedOpenAIWS(ctx context.Context, account
 			capture.Data("ws_handshake_error_body", handshakeErr.Body)
 			capture.Note("ws_handshake_error_body_scope", map[string]any{"read_limit_bytes": 8 << 10, "complete": false})
 		}
+		capture.MarkFailure("ws_handshake_failed")
 		capture.Finish("ws_handshake_failed")
 		return conn, status, responseHeaders, err
 	}
@@ -137,9 +139,15 @@ func (r *openAIWSRecording) beforeWrite(ctx context.Context, msgType coderws.Mes
 		if fresh == nil {
 			r.capture.Finish("account_disabled_or_policy_unavailable")
 			r.capture = nil
-		} else if r.capture == nil {
-			r.capture = r.gateway.getOpenAIRecorder().Begin(fresh.ID, openAIRecordingMetadata(ctx, fresh, "websocket_resumed"))
-			r.capture.Note("ws_existing_connection", r.meta)
+		} else {
+			if r.capture.Rolling() && r.turn.Load() > 0 {
+				r.capture.Finish("ws_next_turn")
+				r.capture = nil
+			}
+			if r.capture == nil {
+				r.capture = r.gateway.getOpenAIRecorder().Begin(fresh.ID, openAIRecordingMetadata(ctx, fresh, "websocket_resumed"))
+				r.capture.Note("ws_existing_connection", r.meta)
+			}
 		}
 		capture := r.capture
 		leaseCorrelation := r.leaseCorrelation
@@ -151,6 +159,7 @@ func (r *openAIWSRecording) beforeWrite(ctx context.Context, msgType coderws.Mes
 		} else if wireModel.Exists() {
 			modelStatus = "invalid_or_too_long"
 		}
+		capture.StartWSTurn()
 		capture.Note("ws_turn_start", map[string]any{
 			"turn": r.turn.Add(1), "wire_model": model, "wire_model_status": modelStatus,
 			"correlation": openAIRecordingCorrelation(ctx, "ws_turn"), "lease_correlation": leaseCorrelation,
@@ -172,12 +181,36 @@ func (r *openAIWSRecording) read(msgType coderws.MessageType, payload []byte, er
 		return
 	}
 	capture := r.current()
+	release := capture.Hold()
+	if release == nil {
+		return
+	}
+	defer release()
 	frame := r.frame.Add(1)
+	terminal, bareError := capture.ObserveWS(payload)
 	capture.DataEvent("ws_receive", payload, map[string]any{"frame": frame, "message_type": int(msgType), "turn": r.turn.Load()})
 	if err != nil {
+		if coderws.CloseStatus(err) != coderws.StatusNormalClosure && !errors.Is(err, context.Canceled) {
+			capture.MarkFailure("ws_read_error")
+		}
 		capture.Note("ws_read_end", map[string]any{"error_kind": upstreamrecord.ErrorKind(err), "close_status": int(coderws.CloseStatus(err))})
 		capture.Finish("ws_read_ended")
+	} else if bareError {
+		// An error may be followed by response.failed or by a long idle period.
+		const trailingFailureGrace = 5 * time.Second
+		time.AfterFunc(trailingFailureGrace, func() { r.finishTurn(capture) })
+	} else if terminal {
+		r.finishTurn(capture)
 	}
+}
+
+func (r *openAIWSRecording) finishTurn(capture *upstreamrecord.Capture) {
+	r.mu.Lock()
+	if r.capture == capture {
+		r.capture = nil
+	}
+	r.mu.Unlock()
+	capture.Finish("ws_terminal")
 }
 
 func (r *openAIWSRecording) finish(reason string) {

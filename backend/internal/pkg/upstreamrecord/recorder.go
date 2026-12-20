@@ -25,9 +25,10 @@ const (
 )
 
 type Options struct {
-	Directory string
-	KeyFile   string
-	MaxBytes  int64
+	Directory     string
+	KeyFile       string
+	MaxBytes      int64
+	ErrorMaxBytes int64 // Zero retains the non-destructive legacy segment writer.
 }
 
 type Event struct {
@@ -47,6 +48,9 @@ type Summary struct {
 	RecordingComplete bool             `json:"recording_complete"`
 	LostEvents        int64            `json:"lost_events"`
 	ObservedBytes     map[string]int64 `json:"observed_bytes"`
+	HTTPStatus        int              `json:"http_status,omitempty"`
+	Failure           string           `json:"failure,omitempty"`
+	ErrorPreview      []byte           `json:"error_preview,omitempty"`
 }
 
 type queuedEvent struct {
@@ -141,8 +145,10 @@ type Capture struct {
 	finishing bool
 	holds     int
 	reason    string
-	// Only the writer goroutine uses written.
-	written bool
+	outcome   outcome
+	// The writer owns both fields, outside of mu.
+	written     bool
+	pendingFile *pendingCapture
 }
 
 func (c *Capture) ID() string {
@@ -190,7 +196,14 @@ func (c *Capture) data(stream string, payload []byte, details json.RawMessage) {
 		return
 	}
 	c.mu.Lock()
+	if c.ended {
+		c.mu.Unlock()
+		return
+	}
 	c.observed[stream] += int64(len(payload))
+	if c.recorder.opts.ErrorMaxBytes > 0 && stream == "response_body" {
+		c.outcome.observeBody(payload)
+	}
 	c.mu.Unlock()
 	for len(payload) > 0 {
 		n := min(len(payload), chunkBytes)
@@ -354,11 +367,8 @@ func (r *Recorder) run() {
 			}
 		}
 	}()
-	write := func(e Event) {
-		r.mu.Lock()
-		failed := r.fault != ""
-		r.mu.Unlock()
-		if failed {
+	write := func(c *Capture, e Event, end *Summary) {
+		if r.failed.Load() {
 			return
 		}
 		var err error
@@ -366,9 +376,14 @@ func (r *Recorder) run() {
 			archive, err = openArchive(r.opts)
 		}
 		if err == nil {
-			err = archive.write(e)
+			err = archive.write(c, e, end)
 		}
 		if err != nil {
+			if archive != nil && archive.pools != nil {
+				// Never leak the other pending descriptors after an I/O fault.
+				// The interrupted prefixes are recovered on the next startup.
+				archive.pools.closePending()
+			}
 			reason := "archive_write_failed"
 			if errors.Is(err, errArchiveFull) {
 				reason = "capacity_reached"
@@ -385,14 +400,14 @@ func (r *Recorder) run() {
 	start := func(c *Capture) {
 		if !c.written {
 			c.written = true
-			write(Event{Schema: 1, CaptureID: c.id, AccountID: c.accountID, At: c.startedAt, Kind: "capture_start", Details: c.start})
+			write(c, Event{Schema: 1, CaptureID: c.id, AccountID: c.accountID, At: c.startedAt, Kind: "capture_start", Details: c.start}, nil)
 		}
 	}
 	for {
 		select {
 		case item := <-r.queue:
 			start(item.capture)
-			write(item.event)
+			write(item.capture, item.event, nil)
 			item.capture.mu.Lock()
 			item.capture.pending--
 			item.capture.mu.Unlock()
@@ -417,10 +432,14 @@ func (r *Recorder) run() {
 		for _, c := range finished {
 			start(c)
 			c.mu.Lock()
-			summary, _ := json.Marshal(Summary{Reason: c.reason, RecordingComplete: c.lost == 0, LostEvents: c.lost, ObservedBytes: c.observed})
+			result := Summary{Reason: c.reason, RecordingComplete: c.lost == 0, LostEvents: c.lost, ObservedBytes: c.observed}
+			if r.opts.ErrorMaxBytes > 0 {
+				c.outcome.summarize(&result)
+			}
+			summary, _ := json.Marshal(result)
 			end := Event{Schema: 1, CaptureID: c.id, AccountID: c.accountID, Sequence: c.sequence + 1, At: time.Now().UTC(), Kind: "capture_end", Details: summary}
 			c.mu.Unlock()
-			write(end)
+			write(c, end, &result)
 		}
 		if stopping {
 			return

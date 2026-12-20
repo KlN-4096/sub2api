@@ -195,6 +195,9 @@ func (b *observedBody) Read(p []byte) (int, error) {
 		if b.eof.Load() && b.trailers != nil {
 			b.c.Note(b.stream+"_trailers", Headers(b.trailers()))
 		}
+		if !b.eof.Load() && !errors.Is(err, context.Canceled) {
+			b.c.MarkFailure(b.stream + "_read_error")
+		}
 		if b.response {
 			b.exchange.mu.Lock()
 			b.exchange.scheduleGraceLocked()
@@ -213,6 +216,9 @@ func (b *observedBody) Close() error {
 		reason = ErrorKind(b.ctx.Err())
 	}
 	b.closeOnce.Do(func() {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			b.c.MarkFailure(b.stream + "_close_error")
+		}
 		b.c.Note(b.stream+"_closed", map[string]any{"reason": reason, "close_error_kind": ErrorKind(err)})
 		b.exchange.endBody(b.response, reason)
 	})
@@ -244,6 +250,9 @@ func PrepareHTTP(c *Capture, request *http.Request) (*http.Request, func(*http.R
 	})
 	observation := &httpObservation{capture: c}
 	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+		if info.Err != nil && !errors.Is(info.Err, context.Canceled) {
+			c.MarkFailure("request_write_error")
+		}
 		c.Note("request_written", map[string]string{"error_kind": ErrorKind(info.Err)})
 	}}
 	out := request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
@@ -263,6 +272,7 @@ func PrepareHTTP(c *Capture, request *http.Request) (*http.Request, func(*http.R
 	}
 	return out, func(response *http.Response, err error) (*http.Response, error) {
 		if response != nil {
+			c.observeHeaders(request, response)
 			c.Note("response_headers", map[string]any{
 				"status": response.StatusCode, "headers": Headers(response.Header),
 				"content_length": response.ContentLength, "uncompressed": response.Uncompressed,
@@ -270,6 +280,9 @@ func PrepareHTTP(c *Capture, request *http.Request) (*http.Request, func(*http.R
 			})
 		}
 		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				c.MarkFailure("transport_error")
+			}
 			c.Note("transport_error", map[string]string{"error_kind": ErrorKind(err)})
 			if response == nil || response.Body == nil || response.Body == http.NoBody {
 				observation.endBody(true, "transport_error")
