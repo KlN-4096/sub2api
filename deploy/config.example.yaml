@@ -249,7 +249,10 @@ gateway:
   openai_recording:
     directory: "" # 空值：$DATA_DIR/openai-recordings（DATA_DIR 空则 ./data）
     key_file: "" # 空值：$DATA_DIR/openai-recording.key，必须在归档目录之外，单独备份
-    max_bytes: 2147483648 # 2 GiB；满额停止并告警，不删除/覆盖旧记录；重启重新计数
+    max_bytes: 2147483648 # 2 GiB；双池时为正常记录的目标容量
+    # 0 保留旧版单池满即停止；例如 4294967296 启用独立 4 GiB 错误池。
+    # 双池各自按整条记录滚动，保留最新一条；在写记录可短时超额。旧版混合分段不自动删除。
+    error_max_bytes: 0
   # Timeout for waiting upstream response headers (seconds)
   # 等待上游响应头超时时间（秒）
   response_header_timeout: 600

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/upstreamrecord"
 	coderws "github.com/coder/websocket"
@@ -163,6 +164,45 @@ func TestOpenAIRecordingWSReusedLeaseHasCurrentRequestCorrelation(t *testing.T) 
 		return
 	}
 	t.Fatal("missing WS turn association")
+}
+
+func TestOpenAIRecordingRollingWSIsolatesTurns(t *testing.T) {
+	svc, opts, account := openAIRecordingFixture(t)
+	svc.openaiRecording = nil
+	svc.cfg = &config.Config{}
+	svc.cfg.Gateway.OpenAIRecording = config.GatewayOpenAIRecordingConfig{
+		Directory: opts.Directory, KeyFile: opts.KeyFile, MaxBytes: 2 << 20, ErrorMaxBytes: 4 << 20,
+	}
+	ctx := context.Background()
+	binding := &openAIWSRecording{gateway: svc, account: account, capture: svc.beginOpenAIRecording(ctx, account, "websocket")}
+	start := func() *upstreamrecord.Capture {
+		t.Helper()
+		c, frame, release := binding.beforeWrite(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"test"}`))
+		require.NotNil(t, c)
+		c.Note("ws_send_end", map[string]any{"frame": frame})
+		release()
+		return c
+	}
+	ok := start()
+	binding.read(coderws.MessageText, []byte(`{"type":"response.completed"}`), nil)
+	other := start()
+	binding.read(coderws.MessageText, []byte(`{"type":"error","error":{"code":"test"}}`), nil)
+	binding.read(coderws.MessageText, []byte(`{"type":"response.failed"}`), nil)
+	dropped := start()
+	binding.read(coderws.MessageText, nil, io.ErrUnexpectedEOF)
+	events := readOpenAIRecordingEvents(t, svc, opts)
+	for _, tc := range []struct{ id, pool string }{{ok.ID(), "normal"}, {other.ID(), "error"}, {dropped.ID(), "error"}} {
+		files, err := filepath.Glob(filepath.Join(opts.Directory, "*-"+tc.id+"."+tc.pool+".oaicapture"))
+		require.NoError(t, err)
+		require.Len(t, files, 1)
+	}
+	var failures int
+	for _, e := range events {
+		if e.Kind == "ws_receive" && e.CaptureID == other.ID() {
+			failures++
+		}
+	}
+	require.Equal(t, 2, failures, "bare error and following failure must stay together")
 }
 
 type recordingMarshalOnce struct{ calls *atomic.Int64 }

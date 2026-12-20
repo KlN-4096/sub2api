@@ -16,6 +16,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/upstreamrecord"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -750,6 +751,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
+	recording := upstreamrecord.HTTPBodyCapture(resp)
 	if hasResponsesClientToolMapping(clientToolMapping) {
 		resp.Body = newResponsesClientToolStreamBody(resp.Body, clientToolMapping, maxLineSize, s.cfg)
 	}
@@ -901,6 +903,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			upstreamMessage = normalized
 		}
 		eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
+		if recording != nil && (eventType == "error" || isOpenAIWSTerminalEvent(eventType)) {
+			recording.ObserveTerminal(eventType)
+		}
 		responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
 		firstFrame.observeEvent(eventType, turnStart)
 		if responseID == "" && eventResponseID != "" {
@@ -1130,6 +1135,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	// If a real terminal event was already forwarded it wins. Otherwise only
 	// fully emitted output_item.done items may enter the continuation.
 	if errors.Is(context.Cause(streamCtx), errBridgeInterrupt) && !bareErrorPending {
+		recording.ObserveTerminal("response.cancelled")
 		if _, err := replayCollector.control.take(ctx, 0); err != nil {
 			return resultWithUsage(), err
 		}
@@ -1155,12 +1161,14 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		return resultWithUsage(), errors.New(bareErrorMessage)
 	}
 	if err := scanner.Err(); err != nil {
+		recording.MarkFailure("stream_read_error")
 		streamErr := fmt.Errorf("read upstream http bridge stream: %w", err)
 		if (turn == 1 || account.UsesGatewayPool()) && !clientDisconnected && !wroteDownstream {
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, streamErr, true)
 		}
 		return resultWithUsage(), streamErr
 	}
+	recording.MarkFailure("missing_terminal")
 	terminalErr := errors.New("upstream http bridge stream ended before terminal event")
 	if sawDone {
 		terminalErr = errors.New("upstream http bridge stream sent [DONE] before terminal event")
