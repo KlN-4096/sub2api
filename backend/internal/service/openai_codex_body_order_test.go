@@ -13,21 +13,22 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// 期望序直接抄自 codex-rs 16ff14c，不引用生产表：生产表被改动时这里必须失败。
+// Responses / WS 对照 rust-v0.179.0；旧客户端的 instructions 仍放在 input 前。
 var (
-	codexWantResponsesOrder = []string{ // codex-api/src/common.rs:282-307 ResponsesApiRequest
-		"model", "instructions", "input", "tools", "tool_choice", "parallel_tool_calls", "reasoning",
-		"store", "stream", "stream_options", "include", "service_tier", "prompt_cache_key", "text",
-		"client_metadata", "access_programs",
+	codexWantResponsesOrder = []string{ // ResponsesApiRequest
+		"model", "stream", "service_tier", "instructions", "input", "tools", "tool_choice",
+		"parallel_tool_calls", "reasoning", "store", "stream_options", "include", "prompt_cache_key",
+		"prompt_cache_options", "text", "client_metadata", "access_programs", "request_country",
 	}
 	codexWantCompactOrder = []string{ // codex-api/src/common.rs:48-65 CompactionInput
 		"model", "input", "instructions", "tools", "parallel_tool_calls", "reasoning", "service_tier",
 		"prompt_cache_key", "text", "access_programs",
 	}
-	codexWantWSCreateOrder = []string{ // codex-api/src/common.rs:334-363 + :388-394 的 serde tag
-		"type", "model", "instructions", "previous_response_id", "input", "tools", "tool_choice",
-		"parallel_tool_calls", "reasoning", "store", "stream", "stream_options", "include",
-		"service_tier", "prompt_cache_key", "text", "generate", "client_metadata", "access_programs",
+	codexWantWSCreateOrder = []string{ // ResponseCreateWsRequest + serde tag
+		"type", "model", "stream", "service_tier", "previous_response_id", "instructions", "input",
+		"tools", "tool_choice", "parallel_tool_calls", "reasoning", "store", "stream_options", "include",
+		"prompt_cache_key", "prompt_cache_options", "text", "generate", "client_metadata", "access_programs",
+		"request_country",
 	}
 )
 
@@ -82,7 +83,7 @@ func TestReorderCodexTopLevelFields(t *testing.T) {
 			`"instructions":"i","model":"m","zzz_unknown":1,"aaa_unknown":2,"store":false,"stream":true}`)
 		out := reorderCodexTopLevelFields(in, codexResponsesFieldOrder)
 		require.Equal(t, []string{
-			"model", "instructions", "input", "store", "stream", "include", "client_metadata",
+			"model", "stream", "instructions", "input", "store", "include", "client_metadata",
 			"zzz_unknown", "aaa_unknown",
 		}, topLevelKeys(t, out))
 		// 值的原始字节原样搬运：嵌套对象的键序不得被重排。
@@ -99,7 +100,7 @@ func TestReorderCodexTopLevelFields(t *testing.T) {
 	})
 
 	t.Run("已是目标序时是恒等变换", func(t *testing.T) {
-		in := []byte(`{"model":"m","instructions":"i","input":[],"stream":true}`)
+		in := []byte(`{"model":"m","stream":true,"instructions":"i","input":[]}`)
 		out := reorderCodexTopLevelFields(in, codexResponsesFieldOrder)
 		require.Equal(t, string(in), string(out))
 		require.Same(t, &in[0], &out[0], "canonical wire must not be copied")

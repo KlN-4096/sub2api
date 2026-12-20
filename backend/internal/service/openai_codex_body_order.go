@@ -11,10 +11,9 @@ import (
 
 // 真实客户端的请求体是 serde 结构体序列化的，顶层键序固定为字段声明序；网关的非透传
 // 路径把请求体解成 map[string]any 再 marshal，Go 按字典序输出，两者完全对不上。
-// 顺序取自 16ff14c codex-api/src/common.rs：
-//
-//	ResponsesApiRequest  common.rs:282
-//	CompactionInput      common.rs:48（注意 input 在 instructions 之前，与 Responses 相反）
+// ResponsesApiRequest 取自 rust-v0.179.0 codex-api/src/common.rs。路由字段必须在
+// 可能很大的 input 前。兼容旧客户端的 instructions，不将其改写成新的 input 项。
+// /responses/compact 保留原有 CompactionInput 顺序。
 //
 // 只重排顶层键，值的原始字节原样搬运——嵌套结构的键序、转义、数字写法都不受影响。
 // 表外键按原相对顺序追加到末尾：compact 白名单仍放行 previous_response_id（第三方客户端
@@ -23,9 +22,9 @@ import (
 // 顺序本身就是随机的，字典序落在它的分布内。
 var (
 	codexResponsesFieldOrder = []string{
-		"model", "instructions", "input", "tools", "tool_choice", "parallel_tool_calls",
-		"reasoning", "store", "stream", "stream_options", "include", "service_tier",
-		"prompt_cache_key", "text", "client_metadata", "access_programs",
+		"model", "stream", "service_tier", "instructions", "input", "tools", "tool_choice",
+		"parallel_tool_calls", "reasoning", "store", "stream_options", "include", "prompt_cache_key",
+		"prompt_cache_options", "text", "client_metadata", "access_programs", "request_country",
 	}
 	codexCompactFieldOrder = []string{
 		"model", "input", "instructions", "tools", "parallel_tool_calls", "reasoning",
@@ -149,10 +148,10 @@ func reorderCodexTopLevelFields(body []byte, order []string) []byte {
 	return append(out, '}')
 }
 
-// ResponseCreateWsRequest（16ff14c: codex-api/src/common.rs:334-363）；外层 ResponsesWsRequest
-// 的 serde tag 让 type 排在最前（common.rs:388-394）。
+// rust-v0.179.0 ResponseCreateWsRequest：外层 serde tag 在最前；tool_results 不序列化。
 var codexWSCreateFieldOrder = []string{
-	"type", "model", "instructions", "previous_response_id", "input", "tools", "tool_choice",
-	"parallel_tool_calls", "reasoning", "store", "stream", "stream_options", "include",
-	"service_tier", "prompt_cache_key", "text", "generate", "client_metadata", "access_programs",
+	"type", "model", "stream", "service_tier", "previous_response_id", "instructions", "input",
+	"tools", "tool_choice", "parallel_tool_calls", "reasoning", "store", "stream_options", "include",
+	"prompt_cache_key", "prompt_cache_options", "text", "generate", "client_metadata", "access_programs",
+	"request_country",
 }

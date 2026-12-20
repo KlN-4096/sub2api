@@ -53,17 +53,18 @@ WINDOW_NUMBER = 3
 # 探针发的 inference-call-id 原值；网关每次出站新铸 v4（原值直通即跨账号关联；真客户端
 # 每次 attempt 新铸，rollout-trace/src/inference.rs:347-349）。
 INFER_ID = "bbd9bf7b-cb3d-48e7-bdcb-1c4bba7ee0a1"
-# 顶层字段序，抄自 codex-rs 16ff14c codex-api/src/common.rs（Responses :282-307 /
-# CompactionInput :48-65 / ResponseCreateWsRequest :334-363 + serde tag 让 type 最前）。
-RESPONSES_ORDER = ["model", "instructions", "input", "tools", "tool_choice", "parallel_tool_calls",
-                   "reasoning", "store", "stream", "stream_options", "include", "service_tier",
-                   "prompt_cache_key", "text", "client_metadata", "access_programs"]
+# rust-v0.179.0 ResponsesApiRequest / ResponseCreateWsRequest。兼容旧版 instructions
+# 和原有 /responses/compact；不要求客户端提供可选字段。
+RESPONSES_ORDER = ["model", "stream", "service_tier", "instructions", "input", "tools",
+                   "tool_choice", "parallel_tool_calls", "reasoning", "store", "stream_options",
+                   "include", "prompt_cache_key", "prompt_cache_options", "text", "client_metadata",
+                   "access_programs", "request_country"]
 COMPACT_ORDER = ["model", "input", "instructions", "tools", "parallel_tool_calls", "reasoning",
                  "service_tier", "prompt_cache_key", "text", "access_programs"]
-WS_CREATE_ORDER = ["type", "model", "instructions", "previous_response_id", "input", "tools",
-                   "tool_choice", "parallel_tool_calls", "reasoning", "store", "stream",
-                   "stream_options", "include", "service_tier", "prompt_cache_key", "text",
-                   "generate", "client_metadata", "access_programs"]
+WS_CREATE_ORDER = ["type", "model", "stream", "service_tier", "previous_response_id", "instructions",
+                   "input", "tools", "tool_choice", "parallel_tool_calls", "reasoning", "store",
+                   "stream_options", "include", "prompt_cache_key", "prompt_cache_options", "text",
+                   "generate", "client_metadata", "access_programs", "request_country"]
 # WS turn-state：探针入站握手带 WS_TURN_STATE、首帧不带（网关按真客户端的位置补进帧内，
 # core/src/client.rs:1792-1793），第二帧自带 WS_OWN_TURN_STATE（不得被覆盖）。
 WS_TURN_STATE = "ts-handshake"
@@ -660,7 +661,9 @@ def selftest():
                     ["x-codex-turn-metadata", json.dumps(good_meta)],
                     ["x-codex-inference-call-id", "DERIVED"],
                     ["content-encoding", "zstd"]]
-    base_body = {"model": "gpt-5.4", "prompt_cache_key": "S",
+    base_body = {"model": "gpt-5.4", "stream": True, "service_tier": "default", "input": [],
+                 "stream_options": {"reasoning_summary_delivery": "sequential_cutoff"},
+                 "prompt_cache_key": "S", "prompt_cache_options": {"ttl": "30m"},
                  "client_metadata": {"session_id": "S", "thread_id": "S",
                                      "x-codex-installation-id": "I",
                                      "x-codex-window-id": "S:%d" % WINDOW_NUMBER,
@@ -744,6 +747,8 @@ def selftest():
          "不该压缩的端点"),
         ("顶层字段序错乱（map 字典序）",
          [mutate(lambda h, b: (b.__setitem__("model", b.pop("model"))))], [case], "字段序错乱"),
+        ("HTTP 路由字段滞后",
+         [mutate(lambda h, b: b.__setitem__("stream", b.pop("stream")))], [case], "字段序错乱"),
         ("未知顶层字段",
          [mutate(lambda h, b: b.__setitem__("zzz_unknown", 1))], [case], "不在字段序表里"),
         ("多发独立安装头",
@@ -1019,7 +1024,9 @@ def selftest_ws():
                   ["x-codex-turn-metadata", json.dumps(good_meta)],
                   ["openai-beta", "responses_websockets=2026-02-06"]] + \
                  [[k, v] for k, v in sorted(WS_CONDITIONAL.items())]
-    frame_body = {"type": "response.create", "model": "gpt-5.4", "prompt_cache_key": "S",
+    frame_body = {"type": "response.create", "model": "gpt-5.4", "stream": True,
+                  "service_tier": "default", "input": [], "prompt_cache_key": "S",
+                  "prompt_cache_options": {"ttl": "12h"},
                   "client_metadata": {"session_id": "S", "thread_id": "S",
                                       "x-codex-installation-id": "I",
                                       "x-codex-window-id": "S:%d" % WINDOW_NUMBER,
@@ -1146,6 +1153,9 @@ def selftest_ws():
          "turn-state 被覆盖"),
         ("WS 帧顶层字段序错乱（type 不在最前）",
          rows(mutate_frame=lambda i, b: b.__setitem__("type", b.pop("type"))),
+         "字段序错乱"),
+        ("WS 路由字段滞后",
+         rows(mutate_frame=lambda i, b: b.__setitem__("service_tier", b.pop("service_tier"))),
          "字段序错乱"),
         ("WS 首帧没有盖 stream-request-start-ms",
          rows(mutate_frame=lambda i, b: b["client_metadata"].pop("x-codex-ws-stream-request-start-ms")
