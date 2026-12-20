@@ -1941,17 +1941,28 @@ func normalizeOpenAIResponseFormatSchemasBody(body []byte) ([]byte, bool, error)
 	return normalized, true, nil
 }
 
-func normalizeOpenAIResponsesWebSocketCompatibilityBody(body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
-	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{ResponsesLite: responsesLite, WebSocket: true})
+// Do not extend the Codex Responses options to /compact, /input_tokens or
+// requests translated from another API (e.g. Chat Completions).
+func isCodexResponsesOptionsPath(c *gin.Context) bool {
+	return c != nil && c.Request != nil && c.Request.URL != nil &&
+		strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses")
 }
 
-func normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(cfg *config.Config, body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
-	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite, WebSocket: true})
+func normalizeOpenAIResponsesWebSocketCompatibilityBody(body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
+	return normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(nil, nil, body, account, responsesLite)
+}
+
+func normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(c *gin.Context, cfg *config.Config, body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
+	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{
+		Config: cfg, ResponsesLite: responsesLite, WebSocket: true,
+		PreserveCodexOptions: codexDeviceWireProfileEnabled(c, account),
+	})
 }
 
 type openAIResponsesCompatibilityOptions struct {
-	Config        *config.Config
-	ResponsesLite bool
+	Config               *config.Config
+	ResponsesLite        bool
+	PreserveCodexOptions bool
 	// Compact marks the /responses/compact wire shape, which is left as-is
 	// by request-shape compatibility rewrites such as web_search history.
 	Compact bool
@@ -1962,6 +1973,65 @@ type openAIResponsesCompatibilityOptions struct {
 	// HTTP bridge sends over HTTP get the HTTP compaction again (see
 	// compactOpenAIWSHTTPBridgeAdditionalToolsIDs).
 	WebSocket bool
+}
+
+// Only inspect the requested child and check for duplicates. The regular
+// ingress rejects ambiguous JSON; keep the same invariant for internal calls.
+func codexRawResponseOption(obj gjson.Result, key string) (value string, single bool) {
+	if key == "" || !obj.IsObject() {
+		return "", false
+	}
+	count := 0
+	seen := false
+	obj.ForEach(func(k, v gjson.Result) bool {
+		count++
+		if k.Str != key {
+			return true
+		}
+		if seen || v.Type != gjson.String || !validCodexResponseOption(key, v.Str) {
+			value = ""
+			return false
+		}
+		seen = true
+		value = v.Str
+		return true
+	})
+	return value, count == 1 && value != ""
+}
+
+// Filter only the individual options, never decode or re-encode the full input.
+// Well-formed, single-key objects keep their exact bytes.
+func filterCodexOAuthFields(body []byte, opts openAIResponsesCompatibilityOptions) ([]byte, bool, error) {
+	normalized := body
+	changed := false
+	for _, field := range openAIChatGPTInternalUnsupportedFields {
+		obj := parseRawJSONView(normalized).Get(field)
+		if !obj.Exists() {
+			continue
+		}
+		var keep map[string]string
+		if opts.PreserveCodexOptions && !opts.Compact {
+			key := codexResponseOptionKey(field)
+			value, single := codexRawResponseOption(obj, key)
+			if single {
+				continue
+			}
+			if value != "" {
+				keep = map[string]string{key: value}
+			}
+		}
+		var err error
+		if keep != nil {
+			normalized, err = sjson.SetBytes(normalized, field, keep)
+		} else {
+			normalized, err = sjson.DeleteBytes(normalized, field)
+		}
+		if err != nil {
+			return body, false, fmt.Errorf("normalize Codex body field %s: %w", field, err)
+		}
+		changed = true
+	}
+	return normalized, changed, nil
 }
 
 func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *Account, opts openAIResponsesCompatibilityOptions) ([]byte, bool, error) {
@@ -2027,17 +2097,12 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 		}
 		normalized = oauthBody
 		changed = changed || oauthChanged
-		for _, field := range openAIChatGPTInternalUnsupportedFields {
-			if !gjson.GetBytes(normalized, field).Exists() {
-				continue
-			}
-			next, deleteErr := sjson.DeleteBytes(normalized, field)
-			if deleteErr != nil {
-				return body, false, fmt.Errorf("normalize websocket body delete %s: %w", field, deleteErr)
-			}
-			normalized = next
-			changed = true
+		filtered, filteredFields, err := filterCodexOAuthFields(normalized, opts)
+		if err != nil {
+			return body, false, err
 		}
+		normalized = filtered
+		changed = changed || filteredFields
 		if !opts.Compact {
 			webSearchBody, webSearchChanged, err := ensureOpenAIOAuthWebSearchToolForHistoryBody(normalized, responsesLite)
 			if err != nil {
@@ -2119,6 +2184,10 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 // 1) 删除 ChatGPT internal API 不支持的顶层 Responses 参数
 // 2) store=false 3) 非 compact 保持 stream=true；compact 强制 stream=false
 func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, bool, error) {
+	return normalizeOpenAIPassthroughOAuthBodyWithOptions(body, openAIResponsesCompatibilityOptions{Compact: compact})
+}
+
+func normalizeOpenAIPassthroughOAuthBodyWithOptions(body []byte, opts openAIResponsesCompatibilityOptions) ([]byte, bool, error) {
 	if len(body) == 0 {
 		return body, false, nil
 	}
@@ -2134,17 +2203,12 @@ func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, boo
 		changed = true
 	}
 
-	for _, field := range openAIChatGPTInternalUnsupportedFields {
-		if value := gjson.GetBytes(normalized, field); !value.Exists() {
-			continue
-		}
-		next, err := sjson.DeleteBytes(normalized, field)
-		if err != nil {
-			return body, false, fmt.Errorf("normalize passthrough body delete %s: %w", field, err)
-		}
-		normalized = next
-		changed = true
+	filtered, filteredFields, err := filterCodexOAuthFields(normalized, opts)
+	if err != nil {
+		return body, false, err
 	}
+	normalized = filtered
+	changed = changed || filteredFields
 	if schemaBody, schemaChanged, schemaErr := normalizeOpenAIResponseFormatSchemasBody(normalized); schemaErr != nil {
 		return body, false, schemaErr
 	} else if schemaChanged {
@@ -2180,7 +2244,7 @@ func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, boo
 		}
 	}
 
-	if compact {
+	if opts.Compact {
 		if store := gjson.GetBytes(normalized, "store"); store.Exists() {
 			next, err := sjson.DeleteBytes(normalized, "store")
 			if err != nil {

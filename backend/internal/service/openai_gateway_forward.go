@@ -497,6 +497,7 @@ func (s *OpenAIGatewayService) Forward(
 	// 原生 v2 压缩回合与普通 Lite 轮次同形，首发不补（会话形态不切换、前缀缓存不断）；它失败后换
 	// 兜底模型重试（兜底默认 gpt-5.5，出站摘 Lite 头），重试体用 liteFallbackInstructions 补回。
 	deviceWireProfile := codexDeviceWireProfileEnabled(c, account)
+	preserveCodexOptions := deviceWireProfile && !compatMessagesBridge && isCodexResponsesOptionsPath(c)
 	clientModel, _ := c.Request.Context().Value(ctxkey.Model).(string)
 	realCodexLite := isCodexCLI && deviceWireProfile &&
 		isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader)) &&
@@ -655,6 +656,7 @@ func (s *OpenAIGatewayService) Forward(
 				IsCompact:                           isCompactRequest,
 				SkipDefaultInstructions:             realCodexLite || cacheableDefault,
 				PreserveUpstreamCallIDs:             isCodexCLI && deviceWireProfile,
+				PreserveCodexOptions:                preserveCodexOptions,
 				OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
 				ResponsesLite:                       responsesLite,
 			})
@@ -740,7 +742,7 @@ func (s *OpenAIGatewayService) Forward(
 		if requestView.HasSafetyIdentifier {
 			markPatchDelete("safety_identifier")
 		}
-		if requestView.HasPromptCacheOptions {
+		if requestView.HasPromptCacheOptions && !preserveCodexOptions {
 			markPatchDelete("prompt_cache_options")
 		}
 	}
