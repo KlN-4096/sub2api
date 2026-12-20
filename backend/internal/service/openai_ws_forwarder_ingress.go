@@ -602,7 +602,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	useHTTPBridge := forceHTTPBridge || s.shouldBridgeOpenAIWSHTTP(account, firstPayload.payloadBytes, firstPayload.previousResponseID)
 	// 客户端回带的 turn-state：已知由其他账号铸造（failover 换号）则剥离。
 	turnState := s.guardOpenAICodexTurnStateValue(c, account, c.GetHeader(openAIWSTurnStateHeader))
-	markOpenAITurnStateSent(c, account, turnState)
 	// clientTurnState 只保存"客户端自己持有的值"，双开的帧内只承载它：真客户端的 turn_state
 	// 是每轮新建的 OnceLock（core/src/client.rs:292、:522-526），只可能来自本轮上游的
 	// response.metadata 事件；网关握手铸出的值、会话存储里的旧值客户端从未收到过，复用连接
@@ -632,7 +631,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if turnState == "" && stateStore != nil && sessionHash != "" {
 			if savedTurnState, ok := stateStore.GetSessionTurnState(groupID, sessionHash); ok {
 				turnState = s.guardOpenAICodexTurnStateValue(c, account, savedTurnState)
-				markOpenAITurnStateSent(c, account, turnState)
 			}
 		}
 
@@ -1176,6 +1174,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	agentTaskRecoveryTried := false
+	pendingHandshakeState := ""
 	var acquireTurnLease func(int, string, bool, bool) (*openAIWSConnLease, error)
 	acquireTurnLease = func(turn int, preferred string, forcePreferredConn bool, forceNewConn bool) (*openAIWSConnLease, error) {
 		req := cloneOpenAIWSAcquireRequest(baseAcquireReq)
@@ -1242,6 +1241,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				)
 			}
 			return nil, acquireErr
+		}
+		pendingHandshakeState = ""
+		if !lease.Reused() {
+			pendingHandshakeState = extractOpenAICodexTurnState(req.Headers)
 		}
 		connID := strings.TrimSpace(lease.ConnID())
 		if handshakeTurnState := strings.TrimSpace(lease.HandshakeHeader(openAIWSTurnStateHeader)); handshakeTurnState != "" {
@@ -1313,6 +1316,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				false,
 			)
 		}
+		markCodexWSFrameTurnStateSent(c, account, upstreamPayload, pendingHandshakeState)
+		pendingHandshakeState = ""
 		if debugEnabled {
 			logOpenAIWSModeDebug(
 				"ingress_ws_turn_request_sent account_id=%d turn=%d conn_id=%s payload_bytes=%d",

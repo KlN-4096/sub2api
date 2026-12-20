@@ -87,8 +87,9 @@ func codexWSWireProfileService(cfg *config.Config) *OpenAIGatewayService {
 
 // runCodexWSIngress 起一个入站 WS 服务端，把连接交给 ProxyResponsesWebSocketFromClient；
 // 客户端逐帧发送并等待每轮的终态事件。inbound 是网关看到的入站握手头。
-func runCodexWSIngress(t *testing.T, svc *OpenAIGatewayService, account *Account, inbound http.Header, frames []string) {
+func runCodexWSIngress(t *testing.T, svc *OpenAIGatewayService, account *Account, inbound http.Header, frames []string) []string {
 	t.Helper()
+	var sentStates []string
 	serverErrCh := make(chan error, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
@@ -116,7 +117,12 @@ func runCodexWSIngress(t *testing.T, svc *OpenAIGatewayService, account *Account
 			serverErrCh <- errors.New("unexpected first message type")
 			return
 		}
-		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "offline-token", first, nil)
+		hooks := &OpenAIWSIngressHooks{AfterTurn: func(_ int, result *OpenAIForwardResult, turnErr error) {
+			if result != nil && turnErr == nil {
+				sentStates = append(sentStates, OpenAITurnStateUsageSent(ginCtx))
+			}
+		}}
+		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "offline-token", first, hooks)
 	}))
 	defer server.Close()
 
@@ -153,6 +159,7 @@ func runCodexWSIngress(t *testing.T, svc *OpenAIGatewayService, account *Account
 	case <-time.After(5 * time.Second):
 		t.Fatal("websocket ingress did not finish")
 	}
+	return sentStates
 }
 
 func codexWSIngressInbound() http.Header {
@@ -182,6 +189,34 @@ func requireCodexWSStreamRequestStart(t *testing.T, frame []byte, want string) {
 	require.NoError(t, err, "十进制毫秒：%s", got.Str)
 	now := time.Now().UnixMilli()
 	require.True(t, ms > now-60_000 && ms <= now+1_000, "时间戳不在当前时间窗内：%d vs %d", ms, now)
+}
+
+// The next logical turn reuses the socket, not the preceding tool follow-up's state.
+func TestCodexWSTurnStateUsageFollowsEachCreate(t *testing.T) {
+	for _, mode := range []string{OpenAIWSIngressModePassthrough, OpenAIWSIngressModeCtxPool} {
+		t.Run(mode, func(t *testing.T) {
+			upstream := newCodexWSPacedConn(codexWSCompletedEvent("resp_1"), codexWSCompletedEvent("resp_2"), codexWSCompletedEvent("resp_3"))
+			dialer := &codexWSStagedDialer{conns: []openAIWSClientConn{upstream}}
+			cfg := codexWSWireProfileConfig()
+			svc := codexWSWireProfileService(cfg)
+			svc.openaiWSPassthroughDialer = dialer
+			if mode == OpenAIWSIngressModeCtxPool {
+				pool := newOpenAIWSConnPool(cfg)
+				defer pool.Close()
+				pool.setClientDialerForTest(dialer)
+				svc.openaiWSPool = pool
+			}
+			account := wireProfileTestAccount(true)
+			account.Extra["openai_oauth_responses_websockets_v2_mode"] = mode
+			states := runCodexWSIngress(t, svc, account, codexWSIngressInbound(), []string{codexWSTestFrame, codexWSSecondFrame, codexWSTestFrame})
+			require.Len(t, dialer.Headers(), 1)
+			require.Len(t, upstream.rawWrites, 3)
+			require.Equal(t, []string{"", "own-2", ""}, states)
+			for i, raw := range upstream.rawWrites {
+				require.Equal(t, gjson.GetBytes(raw, "client_metadata."+openAICodexTurnStateHeader).String(), states[i])
+			}
+		})
+	}
 }
 
 // 入站握手带 turn-state：双开握手不带、帧内承载（帧自带的不覆盖）；未开投影维持握手承载。
@@ -215,7 +250,8 @@ func TestCodexDeviceWireProfileWSIngressTurnState(t *testing.T) {
 					// 第二帧：自带 turn-state 与时间戳、顶层键乱序——后续帧的收口点（passthrough
 					// 过滤回调 / ctx_pool sendAndRelay）必须与首帧同样处理：turn-state 保留、
 					// 戳重盖、字段序重排。
-					runCodexWSIngress(t, svc, account, inbound, []string{frame, codexWSSecondFrame})
+					states := runCodexWSIngress(t, svc, account, inbound, []string{frame, codexWSSecondFrame})
+					require.Equal(t, []string{firstNonEmpty(own, "turn-state-1"), "own-2"}, states)
 
 					headers := dialer.Headers()
 					require.Len(t, headers, 1)
@@ -282,7 +318,12 @@ func TestCodexDeviceWireProfileWSIngressUpstreamMintedTurnState(t *testing.T) {
 			account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSIngressModeCtxPool
 			frame2, err := sjson.Set(codexWSTestFrame, "input.0.content", "hi 2")
 			require.NoError(t, err)
-			runCodexWSIngress(t, svc, account, codexWSIngressInbound(), []string{codexWSTestFrame, frame2})
+			states := runCodexWSIngress(t, svc, account, codexWSIngressInbound(), []string{codexWSTestFrame, frame2})
+			wantStates := []string{"", "minted-1"}
+			if enabled {
+				wantStates[1] = ""
+			}
+			require.Equal(t, wantStates, states)
 
 			dump := func() string { return strings.Join(trace.lines, "\n") }
 			headers := dialer.Headers()
@@ -416,6 +457,7 @@ func TestCodexDeviceWireProfileWSV2TurnState(t *testing.T) {
 			require.Empty(t, headers[0].Get(openAICodexTurnStateHeader))
 			require.False(t, gjson.GetBytes(first.rawWrites[0], "client_metadata."+openAICodexTurnStateHeader).Exists())
 			secondFrame := gjson.GetBytes(second.rawWrites[0], "client_metadata."+openAICodexTurnStateHeader).String()
+			require.Equal(t, firstNonEmpty(secondFrame, headers[1].Get(openAICodexTurnStateHeader)), OpenAITurnStateUsageSent(c2))
 			if enabled {
 				require.Empty(t, headers[1].Get(openAICodexTurnStateHeader), "双开重连握手不带 turn-state")
 				require.Empty(t, secondFrame, "会话存储里的值不是客户端持有的值，不得进帧：%s", second.rawWrites[0])
@@ -497,13 +539,14 @@ func TestCodexWSTurnStateEchoGuardIngress(t *testing.T) {
 					inbound.Set(openAICodexTurnStateHeader, "blob-A")
 					frame, err := sjson.Set(codexWSTestFrame, "client_metadata."+openAICodexTurnStateHeader, "blob-A")
 					require.NoError(t, err)
-					runCodexWSIngress(t, svc, account, inbound, []string{frame})
+					states := runCodexWSIngress(t, svc, account, inbound, []string{frame})
 
 					headers := dialer.Headers()
 					require.Len(t, headers, 1)
 					require.Len(t, upstream.rawWrites, 1)
 					sent := upstream.rawWrites[0]
 					frameState := gjson.GetBytes(sent, "client_metadata."+openAICodexTurnStateHeader)
+					require.Equal(t, []string{frameState.String()}, states)
 					if sameAccount {
 						require.Equal(t, !enabled, headers[0].Get(openAICodexTurnStateHeader) == "blob-A",
 							"同账号：未开投影握手承载，双开握手不带")
@@ -571,6 +614,7 @@ func TestCodexWSTurnStateEchoGuardV2(t *testing.T) {
 				require.Len(t, headers, 2)
 				require.Len(t, second.rawWrites, 1)
 				frameState := gjson.GetBytes(second.rawWrites[0], "client_metadata."+openAICodexTurnStateHeader)
+				require.Equal(t, firstNonEmpty(frameState.String(), headers[1].Get(openAICodexTurnStateHeader)), OpenAITurnStateUsageSent(c2))
 				if sameAccount {
 					if enabled {
 						require.Empty(t, headers[1].Get(openAICodexTurnStateHeader))
@@ -1024,8 +1068,8 @@ func TestCodexDeviceWireProfileWSIngressStateStoreFallbackNotInFrame(t *testing.
 	require.True(t, ok, "会话存储里应有握手铸出的 turn-state（否则本用例没覆盖到回落路径）")
 	require.Equal(t, "minted-1", saved)
 
-	runCodexWSIngress(t, svc, account, codexWSIngressInbound(), []string{codexWSTestFrame})
-
+	states := runCodexWSIngress(t, svc, account, codexWSIngressInbound(), []string{codexWSTestFrame})
+	require.Equal(t, []string{""}, states, "未写出的缓存回落值不能记成实际出站")
 	require.Len(t, dialer.Headers(), 1, "同账号同会话复用池里的连接")
 	require.Len(t, upstream.rawWrites, 2)
 	require.False(t, gjson.GetBytes(upstream.rawWrites[1], "client_metadata."+openAICodexTurnStateHeader).Exists(),
