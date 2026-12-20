@@ -372,6 +372,9 @@ func (c *coderOpenAIWSClientConn) WriteFrame(ctx context.Context, msgType coderw
 	}
 	capture, frame, release := c.recording.Load().beforeWrite(ctx, msgType, payload)
 	err := c.conn.Write(ctx, msgType, payload)
+	if err != nil {
+		capture.MarkFailure("ws_write_error")
+	}
 	capture.Note("ws_send_end", map[string]any{"frame": frame, "error_kind": upstreamrecord.ErrorKind(err)})
 	release()
 	return err

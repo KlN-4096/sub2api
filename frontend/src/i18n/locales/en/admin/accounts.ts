@@ -2,7 +2,7 @@ export default {
     accounts: {
       title: 'Account Management',
       upstreamRecordingTitle: 'Upstream interaction recording (not recommended)',
-      upstreamRecordingHint: 'Off by default and independent of the gateway pool. Records only this account’s OpenAI/Codex interactions. Sensitive conversation bodies and routing data are encrypted on disk, increasing resource and storage usage; authentication headers are excluded. Records application data actually sent/read without draining canceled or early-closed responses. The per-instance default limit is 2 GiB; collection stops and warns in service logs at capacity. No log viewer is provided; server administrator export is required.',
+      upstreamRecordingHint: 'Off by default and independent of the gateway pool. Encrypts this account’s OpenAI/Codex conversation bodies and routing data on disk, excluding authentication headers. Only records data actually sent or read, without draining closed responses. Uses extra resources and storage. The default single pool stops at 2 GiB. With a separate error pool configured, each pool replaces its own oldest recordings. Requires administrator export.',
       description: 'Manage AI platform accounts and credentials',
       createAccount: 'Create Account',
       autoRefresh: 'Auto Refresh',

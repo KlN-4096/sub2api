@@ -2,7 +2,7 @@ export default {
     accounts: {
       title: '账号管理',
       upstreamRecordingTitle: '上游交互记录（不推荐启用）',
-      upstreamRecordingHint: '默认关闭，与网关池无关，仅记录此账号的 OpenAI/Codex 交互。会加密保存敏感对话正文及路由信息，增加资源与磁盘消耗；认证头不保存。只记录实际发送/读取的应用层数据，不额外读完已取消或主动关闭的响应。全实例默认 2 GiB，达到上限停止并在服务日志告警；没有日志浏览页面，需服务器管理员导出。',
+      upstreamRecordingHint: '默认关闭，与网关池无关。仅加密保存此账号实际发送和读取的 OpenAI/Codex 对话正文及路由信息，不保存认证头，不额外读完已关闭的响应。会增加资源与磁盘消耗。服务端默认单池 2 GiB，满后停录；配置独立错误池后，正常和错误记录各自滚动覆盖最旧记录。需服务器管理员导出。',
       description: '管理 AI 平台账号和 Cookie',
       createAccount: '添加账号',
       autoRefresh: '自动刷新',

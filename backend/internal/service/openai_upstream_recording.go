@@ -75,6 +75,7 @@ func (s *OpenAIGatewayService) getOpenAIRecorder() *upstreamrecord.Recorder {
 			if configured.MaxBytes > 0 {
 				opts.MaxBytes = configured.MaxBytes
 			}
+			opts.ErrorMaxBytes = configured.ErrorMaxBytes
 		}
 		s.openaiRecording = upstreamrecord.New(opts)
 	})
