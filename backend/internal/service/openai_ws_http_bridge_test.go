@@ -968,8 +968,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnSSEErrorFailoverSafety(t *testing.T) {
 	}
 }
 
-// 桥接转发 error / response.failed 给 WS 客户端前必须把容量降载码改写为可重试
-// 的 server_error：Codex 对 server_is_overloaded/slow_down 判致命并终止会话。
+// 没有有效退避时间的容量降载码仍改写为可重试的 server_error。
 // 账号状态判定使用改写前的原始事件，不受影响。
 func TestProxyOpenAIWSHTTPBridgeTurnRewritesCapacityShedCodeForClient(t *testing.T) {
 	gin.SetMode(gin.TestMode)

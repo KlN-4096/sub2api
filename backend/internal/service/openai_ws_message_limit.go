@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -38,9 +39,8 @@ type openAIWSUpstreamMessageLimit struct {
 }
 
 // openAIWSUpstreamMessageLimitRegistry remembers the message limit announced
-// by the most recent upstream handshake of each account. The HTTP bridge
-// decision is made before an upstream connection is acquired, so it relies on
-// limits observed by earlier handshakes.
+// by the most recent upstream handshake of each account for pre-dial routing.
+// Codex passthrough also checks its own handshake before writing a create.
 type openAIWSUpstreamMessageLimitRegistry struct {
 	mu     sync.RWMutex
 	limits map[int64]openAIWSUpstreamMessageLimit
@@ -49,6 +49,9 @@ type openAIWSUpstreamMessageLimitRegistry struct {
 var openAIWSUpstreamMessageLimits = &openAIWSUpstreamMessageLimitRegistry{
 	limits: make(map[int64]openAIWSUpstreamMessageLimit),
 }
+
+// Internal routing signal, only valid before the first upstream write.
+var errOpenAIWSBridgeBeforeWrite = errors.New("first request exceeds live websocket limit")
 
 // parseOpenAIWSMaxMessageBytes returns the limit announced in handshake
 // response headers, or false when the header is missing or invalid.
@@ -112,16 +115,18 @@ func (s *OpenAIGatewayService) openAIWSHTTPBridgeThreshold(account *Account) (in
 		configured = s.cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes
 	}
 
-	upstream := int64(0)
+	var limit int64
 	if account != nil {
-		if limit, ok := openAIWSUpstreamMessageLimits.lookup(account.ID, time.Now()); ok {
-			upstream = limit - openAIWSUpstreamMessageLimitMargin
-			if upstream <= 0 {
-				upstream = limit
-			}
-		}
+		limit, _ = openAIWSUpstreamMessageLimits.lookup(account.ID, time.Now())
 	}
+	return openAIWSBridgeThreshold(configured, limit)
+}
 
+func openAIWSBridgeThreshold(configured, limit int64) (int64, string) {
+	upstream := limit
+	if limit > openAIWSUpstreamMessageLimitMargin {
+		upstream -= openAIWSUpstreamMessageLimitMargin
+	}
 	switch {
 	case upstream > 0 && (configured <= 0 || upstream < configured):
 		return upstream, openAIWSBridgeThresholdSourceUpstream
@@ -130,6 +135,21 @@ func (s *OpenAIGatewayService) openAIWSHTTPBridgeThreshold(account *Account) (in
 	default:
 		return openAIWSHTTPBridgeThresholdBytesDefault, openAIWSBridgeThresholdSourceDefault
 	}
+}
+
+func (s *OpenAIGatewayService) bridgeAfterCodexWSHandshake(account *Account, headers http.Header, payload []byte) bool {
+	if !account.IsOpenAIOAuthLike() || !s.openAIWSHTTPBridgeEnabled() {
+		return false
+	}
+	// Use this socket's header, not another concurrent dial's cached value.
+	limit, _ := parseOpenAIWSMaxMessageBytes(headers)
+	threshold, source := openAIWSBridgeThreshold(s.cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes, limit)
+	if int64(len(payload)) < threshold || !openAIWSUnchainedCreate(payload) {
+		return false
+	}
+	logOpenAIWSModeInfo("ingress_ws_bridge_before_write account_id=%d payload_bytes=%d threshold_bytes=%d threshold_source=%s",
+		account.ID, len(payload), threshold, source)
+	return true
 }
 
 // SetOpenAIWSClientMaxMessageBytesHeader announces the gateway's client read
