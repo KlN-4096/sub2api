@@ -203,10 +203,15 @@ func TestOpenAIWSPassthroughLargeFirstMessageFollowsUpstreamLimit(t *testing.T) 
 		name          string
 		accountID     int64
 		upstreamLimit int64
+		liveLimit     int64
 		wantBridge    bool
+		codex         bool
 	}{
-		{name: "announced limit keeps WebSocket", accountID: 950001, upstreamLimit: 128 * wsLimitTestMiB},
+		{name: "announced limit keeps WebSocket", accountID: 950001, upstreamLimit: 128 * wsLimitTestMiB, liveLimit: 128 * wsLimitTestMiB},
 		{name: "unknown limit bridges to HTTP", accountID: 950002, wantBridge: true},
+		{name: "cold Codex uses current handshake", accountID: 950003, codex: true, liveLimit: 256 * wsLimitTestMiB},
+		{name: "cold Codex missing limit uses bridge before write", accountID: 950004, codex: true, wantBridge: true},
+		{name: "reduced Codex limit wins over cache", accountID: 950005, codex: true, upstreamLimit: 256 * wsLimitTestMiB, liveLimit: 16 * wsLimitTestMiB, wantBridge: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -222,6 +227,7 @@ func TestOpenAIWSPassthroughLargeFirstMessageFollowsUpstreamLimit(t *testing.T) 
 			cfg.Gateway.MaxLineSize = defaultMaxLineSize
 			cfg.Gateway.OpenAIWS.Enabled = true
 			cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+			cfg.Gateway.OpenAIWS.OAuthEnabled = true
 			cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
 			cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
 			cfg.Gateway.OpenAIWS.IngressModeDefault = OpenAIWSIngressModeCtxPool
@@ -232,6 +238,9 @@ func TestOpenAIWSPassthroughLargeFirstMessageFollowsUpstreamLimit(t *testing.T) 
 				[]byte(`{"type":"response.completed","response":{"id":"resp_large_ws","model":"gpt-5","usage":{"input_tokens":1,"output_tokens":1}}}`),
 			}}
 			dialer := &openAIWSCaptureDialer{conn: upstreamConn}
+			if tt.liveLimit > 0 {
+				dialer.handshake = openAIWSLimitHeader(strconv.FormatInt(tt.liveLimit, 10))
+			}
 			sseBody := strings.Join([]string{
 				`data: {"type":"response.created","response":{"id":"resp_large_bridge","model":"gpt-5"}}`,
 				"",
@@ -264,6 +273,10 @@ func TestOpenAIWSPassthroughLargeFirstMessageFollowsUpstreamLimit(t *testing.T) 
 				},
 			}
 
+			if tt.codex {
+				account.Type = AccountTypeOAuth
+				account.Extra = map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModePassthrough}
+			}
 			errCh := make(chan error, 1)
 			wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, err := coderws.Accept(w, r, nil)
@@ -321,7 +334,12 @@ func TestOpenAIWSPassthroughLargeFirstMessageFollowsUpstreamLimit(t *testing.T) 
 			}
 
 			if tt.wantBridge {
-				require.Zero(t, dialer.DialCount())
+				if tt.codex {
+					require.Equal(t, 1, dialer.DialCount())
+				} else {
+					require.Zero(t, dialer.DialCount())
+				}
+				require.Empty(t, upstreamConn.writes, "an HTTP fallback must never submit the same turn to both transports")
 				require.NotNil(t, httpUpstream.lastReq)
 			} else {
 				require.Equal(t, 1, dialer.DialCount())

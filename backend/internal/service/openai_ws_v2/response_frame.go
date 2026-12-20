@@ -8,11 +8,24 @@ import (
 // IsResponseFrameEvent 判断上游消息算不算响应帧。sub2api 的首字（first_token_ms）统一记第一个响应帧，
 // 无类型帧与 keepalive、error、response.failed 不算（docs/conventions/usage-logs.md「首字」）。
 func IsResponseFrameEvent(eventType string) bool {
+	if IsInterruptControl(eventType) {
+		return false
+	}
 	switch strings.TrimSpace(eventType) {
 	case "", "keepalive", "error", "response.failed":
 		return false
 	}
 	return true
+}
+
+// An interrupt acknowledgement can follow the terminal or even the next
+// create. Its response_id identifies the interrupt target, not a new turn.
+func IsInterruptControl(eventType string) bool {
+	switch strings.TrimSpace(eventType) {
+	case "response.interrupt.accepted", "response.interrupt.failed", "response.interrupted":
+		return true
+	}
+	return false
 }
 
 // notePendingTurnFrame 记下客户端发出 response.create 后、本轮第一个带 response id 的事件之前到达的

@@ -23,6 +23,33 @@ func TestIsResponseFrameEvent(t *testing.T) {
 	}
 }
 
+func TestLateInterruptDoesNotStartOrStealTurn(t *testing.T) {
+	for _, kind := range []string{"response.interrupt.accepted", "response.interrupt.failed", "response.interrupted"} {
+		t.Run(kind, func(t *testing.T) {
+			start := time.Unix(1000, 0)
+			state := &relayState{}
+			observe := func(delay time.Duration, payload string) observedUpstreamEvent {
+				return observeUpstreamMessage(state, []byte(payload), start, func() time.Time { return start.Add(delay) }, nil)
+			}
+			state.setPendingTurnStartedAt(start)
+			observe(time.Second, `{"type":"response.incomplete","response":{"id":"resp_old"}}`)
+			ack := `{"type":"` + kind + `","response_id":"resp_old"}`
+			observe(2*time.Second, ack)
+			require.False(t, state.hasUnfinishedTurn(), "a late acknowledgement is not an unfinished response")
+			state.setPendingTurnStartedAt(start.Add(3 * time.Second))
+			observe(4*time.Second, ack)
+			observe(5*time.Second, `{"type":"response.created","response":{"id":"resp_next"}}`)
+			observe(6*time.Second, ack)
+			got := observe(7*time.Second, `{"type":"response.completed","response":{"id":"resp_next"}}`)
+			require.True(t, got.terminal)
+			require.Equal(t, 4*time.Second, got.duration)
+			require.Equal(t, 2000, *got.firstToken)
+			require.False(t, state.hasUnfinishedTurn())
+			require.Empty(t, state.turnTimingByID)
+		})
+	}
+}
+
 func TestObserveUpstreamMessageTurnFirstTokenCountsFramesBeforeResponseID(t *testing.T) {
 	t.Parallel()
 
