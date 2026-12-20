@@ -69,7 +69,6 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if c != nil && c.Request != nil {
 		// 客户端回带的 turn-state：已知由其他账号铸造（failover 换号）则剥离。
 		turnState = s.guardOpenAICodexTurnStateValue(c, account, c.GetHeader(openAIWSTurnStateHeader))
-		markOpenAITurnStateSent(c, account, turnState)
 		turnMetadata = strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader))
 	}
 	// 帧内只承载客户端自己持有的值（理由见 ingress 的 clientTurnState 注释）。
@@ -138,7 +137,6 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if turnState == "" && stateStore != nil && sessionHash != "" {
 		if savedTurnState, ok := stateStore.GetSessionTurnState(groupID, sessionHash); ok {
 			turnState = s.guardOpenAICodexTurnStateValue(c, account, savedTurnState)
-			markOpenAITurnStateSent(c, account, turnState)
 		}
 	}
 	preferredConnID := ""
@@ -362,9 +360,26 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		if marshalErr != nil {
 			return nil, wrapOpenAIWSFallback("write_request", marshalErr)
 		}
-		writeErr = lease.WriteTextWithContextTimeout(ctx, applyCodexWSFrameWireProfile(c, account, raw, clientTurnState), s.openAIWSWriteTimeout())
+		frame := applyCodexWSFrameWireProfile(c, account, raw, clientTurnState)
+		writeErr = lease.WriteTextWithContextTimeout(ctx, frame, s.openAIWSWriteTimeout())
+		if writeErr == nil {
+			markCodexWSFrameTurnStateSent(c, account, frame, "")
+		}
 	} else {
 		writeErr = lease.WriteJSONWithContextTimeout(ctx, payload, s.openAIWSWriteTimeout())
+		if writeErr == nil && account.TargetsChatGPTCodexUpstream() {
+			var sent string
+			switch metadata := payload["client_metadata"].(type) {
+			case map[string]any:
+				sent, _ = metadata[openAICodexTurnStateHeader].(string)
+			case map[string]string:
+				sent = metadata[openAICodexTurnStateHeader]
+			}
+			if !lease.Reused() {
+				sent = firstNonEmpty(sent, extractOpenAICodexTurnState(wsHeaders))
+			}
+			markOpenAITurnStateSent(c, account, sent)
+		}
 	}
 	if err := writeErr; err != nil {
 		lease.MarkBroken()

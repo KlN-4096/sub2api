@@ -234,6 +234,17 @@ func (s *OpenAIGatewayService) guardOpenAICodexWSFrameTurnState(c *gin.Context, 
 	return payload
 }
 
+// Observe the final create, not the client input, session cache or handshake
+// response. A fresh outbound handshake belongs to its first create only.
+// A frame without state clears the prior turn's usage value on a reused socket.
+func markCodexWSFrameTurnStateSent(c *gin.Context, account *Account, frame []byte, handshake string) {
+	if account == nil || !account.TargetsChatGPTCodexUpstream() {
+		return
+	}
+	state := gjson.GetBytes(frame, "client_metadata."+openAICodexTurnStateHeader)
+	markOpenAITurnStateSent(c, account, firstNonEmpty(state.Str, handshake))
+}
+
 // sweepOpenAICodexTurnStateOrigins 机会式清扫过期溯源记录：每 256 次写入全量遍历一轮，
 // 防止仅靠读侧惰性删除导致的慢泄漏（blob 键无上界）。
 func (s *OpenAIGatewayService) sweepOpenAICodexTurnStateOrigins() {
