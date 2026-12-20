@@ -117,11 +117,23 @@ class ReleaseTests(unittest.TestCase):
 
     def test_build_failure_stops_publication(self):
         with patch.object(local, "ROOT", self.out), patch.object(local, "source", return_value=(self.commit, self.version)), \
+                patch.object(local.codex_protocol, "check"), \
                 patch.object(local, "build", side_effect=RuntimeError("CI failed")), patch.object(local, "publish") as publish, \
                 patch("sys.argv", ["local", "--publish", "--notes", "notes", "--lease", self.commit]):
             with self.assertRaisesRegex(RuntimeError, "CI failed"):
                 local.main()
             publish.assert_not_called()
+
+    def test_protocol_drift_stops_build_and_reused_publication(self):
+        for reuse in ([], ["--reuse", str(self.out)]):
+            with patch.object(local, "source", return_value=(self.commit, self.version)), \
+                    patch.object(local.codex_protocol, "check", side_effect=RuntimeError("drift")), \
+                    patch.object(local, "build") as build, patch.object(local, "publish") as publish, \
+                    patch("sys.argv", ["local", "--publish", "--notes", "notes", "--lease", self.commit, *reuse]):
+                with self.assertRaisesRegex(RuntimeError, "drift"):
+                    local.main()
+                build.assert_not_called()
+                publish.assert_not_called()
 
     def test_failed_first_host_stops_second(self):
         with patch.object(local, "ssh", side_effect=["resume", "", '{"success":false}']) as ssh, \

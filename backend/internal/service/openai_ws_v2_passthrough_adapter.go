@@ -857,7 +857,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	usageMeta.captureRequestedReasoningEffort(originalFirstClientMessage, capturedSessionModel)
 	_, initialUpstreamModel := usageMeta.turnModels(initialRequestModel)
 	SetOpsUpstreamModel(c, initialUpstreamModel)
-	markOpenAITurnStateSent(c, account, turnState)
 	wsURL, err := s.buildOpenAIResponsesWSURL(account)
 	if err != nil {
 		return fmt.Errorf("build ws url: %w", err)
@@ -1007,6 +1006,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	turnLifecycle := newOpenAIWSPassthroughTurnLifecycle(true)
 	var activeTiming atomic.Pointer[openAIWSOutputTiming]
 	noteTurn := func(turn int, startedAt time.Time, frame, projected []byte) {
+		handshakeState := ""
+		if turn == 1 {
+			handshakeState = extractOpenAICodexTurnState(headers)
+		}
+		markCodexWSFrameTurnStateSent(c, account, projected, handshakeState)
 		activeTiming.Store(&openAIWSOutputTiming{startedAt: startedAt})
 		logOpenAIWSV2Passthrough("relay_turn_input account_id=%d turn=%d input_mode=%s client_frame_bytes=%d upstream_frame_bytes=%d",
 			account.ID, turn, s.openaiWSInputs.classify(c, account.ID, turn, frame), len(frame), len(projected))

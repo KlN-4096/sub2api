@@ -12,6 +12,7 @@ import time
 import urllib.parse
 import urllib.request
 
+import codex_protocol
 from deploy import sha
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,7 +42,7 @@ def git(*args):
 def source():
     require(git("symbolic-ref", "HEAD") == BRANCH, "checkout klno first")
     require(not git("status", "--porcelain", "--untracked-files=no"), "commit tracked changes first")
-    for path in ("tools/klno/local.py", "tools/klno/deploy.py", "tools/klno/check-build.sh",
+    for path in ("tools/klno/local.py", "tools/klno/codex_protocol.py", "tools/klno/deploy.py", "tools/klno/check-build.sh",
                  "tools/klno/package_matrix.py", "tools/klno/Dockerfile", "tools/klno/test_local.py"):
         git("ls-files", "--error-unmatch", path)
     commit = git("rev-parse", "HEAD")
@@ -308,6 +309,8 @@ def main():
     if args.deploy and not (args.publish or args.reuse):
         parser.error("--deploy without --publish requires --reuse")
     commit, version = source()
+    if not args.reuse or args.publish:
+        codex_protocol.check()
     if args.reuse:
         out = args.reuse.resolve()
     else:
