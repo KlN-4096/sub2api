@@ -1023,7 +1023,7 @@ func TestPassthroughLifecycle_SecondTurnTimeoutIsNotFailoverSafe(t *testing.T) {
 	}
 }
 
-func TestPassthroughLifecycle_CapacityShedSanitizesErrorCodeAndStripsRetryAfter(t *testing.T) {
+func TestPassthroughLifecycle_CapacityShedPreservesServerBackoff(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	controlCtx, cancelControl := context.WithCancelCause(context.Background())
 	defer cancelControl(context.Canceled)
@@ -1043,14 +1043,12 @@ func TestPassthroughLifecycle_CapacityShedSanitizesErrorCodeAndStripsRetryAfter(
 	errFrame, err := readPassthroughLifecycleFrame(t, clientConn, 3*time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "error", gjson.GetBytes(errFrame, "type").String())
-	require.Equal(t, "server_error", gjson.GetBytes(errFrame, "error.code").String())
-	require.False(t, gjson.GetBytes(errFrame, "error.headers").Exists())
-	require.NotContains(t, string(errFrame), "retry-after")
+	require.Equal(t, "server_is_overloaded", gjson.GetBytes(errFrame, "error.code").String())
+	require.Equal(t, "326", gjson.GetBytes(errFrame, "error.headers.retry-after").String())
 
 	failedFrame, err := readPassthroughLifecycleFrame(t, clientConn, 3*time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "response.failed", gjson.GetBytes(failedFrame, "type").String())
-	require.Equal(t, "server_error", gjson.GetBytes(failedFrame, "response.error.code").String())
-	require.False(t, gjson.GetBytes(failedFrame, "response.error.headers").Exists())
-	require.NotContains(t, string(failedFrame), "retry-after")
+	require.Equal(t, "server_is_overloaded", gjson.GetBytes(failedFrame, "response.error.code").String())
+	require.Equal(t, "326000", gjson.GetBytes(failedFrame, "response.error.headers.retry-after-ms").String())
 }
