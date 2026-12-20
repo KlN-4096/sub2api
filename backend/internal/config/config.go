@@ -1058,9 +1058,10 @@ const (
 )
 
 type GatewayOpenAIRecordingConfig struct {
-	Directory string `mapstructure:"directory"`
-	KeyFile   string `mapstructure:"key_file"`
-	MaxBytes  int64  `mapstructure:"max_bytes"`
+	Directory     string `mapstructure:"directory"`
+	KeyFile       string `mapstructure:"key_file"`
+	MaxBytes      int64  `mapstructure:"max_bytes"`
+	ErrorMaxBytes int64  `mapstructure:"error_max_bytes"` // Positive opts in to two independently rolling pools.
 }
 
 // GatewayConfig API网关相关配置
@@ -2690,6 +2691,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_recording.directory", "")
 	viper.SetDefault("gateway.openai_recording.key_file", "")
 	viper.SetDefault("gateway.openai_recording.max_bytes", int64(2<<30))
+	viper.SetDefault("gateway.openai_recording.error_max_bytes", int64(0))
 	viper.SetDefault("gateway.proxy_probe_response_read_max_bytes", int64(1024*1024))
 	viper.SetDefault("gateway.gemini_debug_response_headers", false)
 	viper.SetDefault("gateway.gemini_cached_content_max_ttl_seconds", 86400)
@@ -3529,6 +3531,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIRecording.MaxBytes < 0 {
 		return fmt.Errorf("gateway.openai_recording.max_bytes must be non-negative")
+	}
+	if c.Gateway.OpenAIRecording.ErrorMaxBytes < 0 {
+		return fmt.Errorf("gateway.openai_recording.error_max_bytes must be non-negative")
 	}
 	if c.Gateway.TextMaxBodySize <= 0 || c.Gateway.TextMaxBodySize > c.Gateway.MaxBodySize {
 		return fmt.Errorf("gateway.text_max_body_size must be positive and no greater than gateway.max_body_size")

@@ -39,6 +39,7 @@ type archiveWriter struct {
 	total   int64
 	buffer  bytes.Buffer
 	zip     *gzip.Writer
+	pools   *rollingArchive
 }
 
 // Each application instance must own its archive directory. Files are unique
@@ -68,6 +69,10 @@ func openArchive(opts Options) (*archiveWriter, error) {
 		return nil, err
 	}
 	defer func() { _ = dir.Close() }()
+	var pools *rollingArchive
+	if opts.ErrorMaxBytes > 0 {
+		pools = newRollingArchive(opts)
+	}
 	var total int64
 	count := 0
 	for {
@@ -86,6 +91,9 @@ func openArchive(opts Options) (*archiveWriter, error) {
 			}
 			// Count all files, not just files whose name we recognize.
 			total += info.Size()
+			if pools != nil {
+				pools.index(info)
+			}
 		}
 		if readErr == io.EOF {
 			break
@@ -94,10 +102,10 @@ func openArchive(opts Options) (*archiveWriter, error) {
 			return nil, readErr
 		}
 	}
-	if total >= opts.MaxBytes {
+	if pools == nil && total >= opts.MaxBytes {
 		return nil, errArchiveFull
 	}
-	key, err := loadOrCreateKey(keyPath, total == 0)
+	key, err := loadOrCreateKey(keyPath, count == 0)
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +117,12 @@ func openArchive(opts Options) (*archiveWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &archiveWriter{opts: opts, aead: aead, total: total}, nil
+	if pools != nil {
+		if err := pools.resume(); err != nil {
+			return nil, err
+		}
+	}
+	return &archiveWriter{opts: opts, aead: aead, total: total, pools: pools}, nil
 }
 
 func privateDirectory(path string) error {
@@ -179,13 +192,13 @@ func readPrivateKey(path string) ([]byte, error) {
 	return key, err
 }
 
-func (w *archiveWriter) write(event Event) error {
+func (w *archiveWriter) frame(event Event) ([]byte, error) {
 	plain, err := json.Marshal(event)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(plain) > maxArchiveEventsBytes {
-		return errors.New("recording event is too large")
+		return nil, errors.New("recording event is too large")
 	}
 	w.buffer.Reset()
 	if w.zip == nil {
@@ -194,17 +207,31 @@ func (w *archiveWriter) write(event Event) error {
 		w.zip.Reset(&w.buffer)
 	}
 	if _, err := w.zip.Write(plain); err != nil {
-		return err
+		return nil, err
 	}
 	if err := w.zip.Close(); err != nil {
-		return err
+		return nil, err
 	}
 	nonce := make([]byte, w.aead.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	frame := make([]byte, 4, 4+len(nonce)+w.buffer.Len()+w.aead.Overhead())
+	frame = append(frame, nonce...)
+	frame = w.aead.Seal(frame, nonce, w.buffer.Bytes(), []byte(archiveMagic))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(frame)-4))
+	return frame, nil
+}
+
+func (w *archiveWriter) write(c *Capture, event Event, end *Summary) error {
+	frame, err := w.frame(event)
+	if err != nil {
 		return err
 	}
-	sealed := w.aead.Seal(nonce, nonce, w.buffer.Bytes(), []byte(archiveMagic))
-	size := int64(4 + len(sealed))
+	if w.pools != nil {
+		return w.pools.write(c, frame, end)
+	}
+	size := int64(len(frame))
 	newSegment := w.file == nil || w.written+size > archiveSegmentBytes
 	additional := size
 	if newSegment {
@@ -231,9 +258,6 @@ func (w *archiveWriter) write(event Event) error {
 			return err
 		}
 	}
-	frame := make([]byte, 4+len(sealed))
-	binary.BigEndian.PutUint32(frame[:4], uint32(len(sealed)))
-	copy(frame[4:], sealed)
 	return w.append(frame)
 }
 

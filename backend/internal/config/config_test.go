@@ -604,6 +604,22 @@ func TestValidateOpenAIFirstOutputTimeoutMinimum(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 }
 
+func TestOpenAIRecordingPoolLimits(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, int64(2<<30), cfg.Gateway.OpenAIRecording.MaxBytes)
+	require.Zero(t, cfg.Gateway.OpenAIRecording.ErrorMaxBytes)
+	t.Setenv("GATEWAY_OPENAI_RECORDING_MAX_BYTES", "2147483648")
+	t.Setenv("GATEWAY_OPENAI_RECORDING_ERROR_MAX_BYTES", "4294967296")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.Equal(t, int64(2<<30), cfg.Gateway.OpenAIRecording.MaxBytes)
+	require.Equal(t, int64(4<<30), cfg.Gateway.OpenAIRecording.ErrorMaxBytes)
+	cfg.Gateway.OpenAIRecording.ErrorMaxBytes = -1
+	require.ErrorContains(t, cfg.Validate(), "gateway.openai_recording.error_max_bytes")
+}
+
 func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	resetViperWithJWTSecret(t)
 
