@@ -332,7 +332,7 @@ type OpenAIForwardResult struct {
 	SearchCount int
 	// AudioUsage carries Voice billing units when present.
 	AudioUsage *AudioUsage
-	// FirstAnswerMs 是首个答案 delta（正文、拒答、工具参数）的到达时延，推理不算；只有 HTTP 流式路径记录。
+	// FirstAnswerMs 是 HTTP 流式或 WS 首个答案 delta（正文、拒答、工具参数）的到达时延，推理不算。
 	FirstAnswerMs *int
 
 	wsReplayInput                []json.RawMessage
@@ -530,6 +530,7 @@ type OpenAIGatewayService struct {
 	openaiScheduler                OpenAIAccountScheduler
 	openaiWSPassthroughDialer      openAIWSClientDialer
 	openaiWSSessionPreemptions     openAIWSSessionPreemptRegistry
+	openaiWSInputs                 openAIWSInputHistory
 	openaiAccountStats             *openAIAccountRuntimeStats
 	openaiModelTransient           *openAIAccountModelTransientState
 	openaiVideoStore               *openaivideo.Store

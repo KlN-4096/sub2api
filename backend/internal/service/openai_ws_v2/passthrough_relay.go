@@ -661,7 +661,7 @@ func runUpstreamToClient(
 			return
 		}
 		wroteDownstream = true
-		if state != nil {
+		if state != nil && !IsInterruptControl(observedEvent.eventType) {
 			state.turnWroteDownstream.Store(true)
 		}
 		if afterWriteClient != nil {
@@ -765,6 +765,10 @@ func observeUpstreamMessage(
 	if eventType == "" {
 		return observedUpstreamEvent{}
 	}
+	if IsInterruptControl(eventType) {
+		// Still forward the original event, including a failed acknowledgement.
+		return observedUpstreamEvent{eventType: eventType}
+	}
 	responseID := strings.TrimSpace(values[1].String())
 	if responseID == "" {
 		responseID = strings.TrimSpace(values[2].String())
@@ -830,7 +834,7 @@ func shouldFinalizePendingBareError(state *relayState, payload []byte, eventType
 		return false
 	}
 	eventType = strings.TrimSpace(eventType)
-	if eventType == "" || eventType == "error" || eventType == "response.failed" {
+	if eventType == "" || eventType == "error" || eventType == "response.failed" || IsInterruptControl(eventType) {
 		return false
 	}
 	if isTerminalEvent(eventType) || eventType == "response.created" {
