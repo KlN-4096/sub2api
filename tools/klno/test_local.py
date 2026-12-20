@@ -24,7 +24,11 @@ class ReleaseTests(unittest.TestCase):
         for name, key in ((self.archive, "archive"), ("deploy.py", "deploy"), ("image.tar", "image")):
             (self.out / name).write_bytes(name.encode())
             self.m[key + "_sha256"] = deploy.sha(self.out / name)
-        (self.out / "checksums.txt").write_text(self.m["archive_sha256"] + "  " + self.archive)
+        self.names = local.release_archives(self.version)
+        for name in self.names:
+            (self.out / name).write_bytes(name.encode())
+        self.m["archives"] = {name: deploy.sha(self.out / name) for name in self.names}
+        (self.out / "checksums.txt").write_bytes(local.checksums(self.m["archives"]).encode())
         (self.out / "manifest.json").write_text(json.dumps(self.m))
         self.draft = dict(id=12, tag_name=self.tag, target_commitish=self.commit, body="notes", draft=True,
                           prerelease=False, assets=[], html_url="offline")
@@ -67,7 +71,18 @@ class ReleaseTests(unittest.TestCase):
         self.publish()
         self.publish()
         self.assertFalse(self.draft["draft"])
-        self.assertEqual([a["name"] for a in self.draft["assets"]], [self.archive, "checksums.txt"])
+        self.assertEqual([a["name"] for a in self.draft["assets"]], self.names + ["checksums.txt"])
+        self.assertEqual(len(self.names), 5)
+        self.assertEqual(len((self.out / "checksums.txt").read_text().splitlines()), 5)
+
+    def test_non_deployment_asset_also_verified(self):
+        self.publish()
+        self.draft["assets"][4]["digest"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(RuntimeError, "published checksum mismatch"):
+            self.publish()
+        (self.out / self.names[-1]).write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "wrong checksum"):
+            local.validate(self.out, self.commit, self.version)
 
     def test_conflicting_draft_never_published(self):
         self.api("assets?name=" + self.archive, data=b"unrelated", upload=True)
