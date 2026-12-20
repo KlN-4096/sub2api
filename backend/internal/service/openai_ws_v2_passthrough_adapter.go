@@ -512,16 +512,24 @@ func (c *openAIWSPassthroughFirstOutputFrameConn) observeUpstreamActivity(msgTyp
 	if c == nil {
 		return
 	}
-	if msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
+	var eventType string
+	if msgType == coderws.MessageText {
+		eventType = strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+	}
+	if isOpenAIWSTerminalEvent(eventType) {
 		c.disarmDeadline(0)
 		return
 	}
-	state := c.deadlineState()
-	if state.armed && state.deadline.phase == openAIWSPassthroughDeadlinePhaseActiveRead {
-		c.armActiveReadDeadline()
-		return
+	c.mu.Lock()
+	active := c.state.armed && c.state.deadline.phase == openAIWSPassthroughDeadlinePhaseActiveRead
+	// Codex compaction can run for minutes without a delta. Renew only the
+	// pending turn's first-output budget, not the longer active-read timeout.
+	// ReadFrame builds its next timer from this state after returning the frame.
+	if eventType == "response.compaction.compacting" && c.state.armed && c.state.deadline.phase == openAIWSPassthroughDeadlinePhaseFirstSemantic {
+		c.state.deadline.startedAt = time.Now()
 	}
-	if msgType == coderws.MessageText && openAIWSPassthroughStartsSemanticOutput(payload) {
+	c.mu.Unlock()
+	if active || openAIWSPassthroughStartsSemanticOutput(eventType) {
 		c.armActiveReadDeadline()
 	}
 }
@@ -579,11 +587,8 @@ func (c *openAIWSPassthroughFirstOutputFrameConn) notifyDeadlineChanged() {
 	}
 }
 
-func openAIWSPassthroughStartsSemanticOutput(payload []byte) bool {
-	eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+func openAIWSPassthroughStartsSemanticOutput(eventType string) bool {
 	switch eventType {
-	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
-		return true
 	case "", "response.created", "response.in_progress", "response.output_item.added", "response.output_item.done":
 		return false
 	}
@@ -593,12 +598,7 @@ func openAIWSPassthroughStartsSemanticOutput(payload []byte) bool {
 }
 
 func openAIWSPassthroughIsTerminalOutput(payload []byte) bool {
-	switch strings.TrimSpace(gjson.GetBytes(payload, "type").String()) {
-	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
-		return true
-	default:
-		return false
-	}
+	return isOpenAIWSTerminalEvent(gjson.GetBytes(payload, "type").String())
 }
 
 var _ openaiwsv2.FrameConn = (*openAIWSClientFrameConn)(nil)
