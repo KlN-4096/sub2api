@@ -42,7 +42,7 @@ def source():
     require(git("symbolic-ref", "HEAD") == BRANCH, "checkout klno first")
     require(not git("status", "--porcelain", "--untracked-files=no"), "commit tracked changes first")
     for path in ("tools/klno/local.py", "tools/klno/deploy.py", "tools/klno/check-build.sh",
-                 "tools/klno/Dockerfile", "tools/klno/test_local.py"):
+                 "tools/klno/package_matrix.py", "tools/klno/Dockerfile", "tools/klno/test_local.py"):
         git("ls-files", "--error-unmatch", path)
     commit = git("rev-parse", "HEAD")
     version = git("show", commit + ":backend/cmd/server/VERSION")
@@ -52,6 +52,18 @@ def source():
 
 def archive_name(version):
     return f"sub2api_{version}_linux_amd64.tar.gz"
+
+
+def release_archives(version):
+    # The publisher runs on a Windows host without the builder's PyYAML.
+    # Require exactly the five known targets, not whatever is in the directory.
+    return [f"sub2api_{version}_{target}" for target in
+            ("linux_amd64.tar.gz", "linux_arm64.tar.gz", "darwin_amd64.tar.gz",
+             "darwin_arm64.tar.gz", "windows_amd64.zip")]
+
+
+def checksums(digests):
+    return "".join(f"{digest}  {name}\n" for name, digest in sorted(digests.items()))
 
 
 def migration_inventory(snapshot):
@@ -113,10 +125,11 @@ def build(commit, version, out):
     with tarfile.open(snapshot) as tar:
         (out / "deploy.py").write_bytes(tar.extractfile("tools/klno/deploy.py").read())
     migrations, rules = migration_inventory(snapshot)
-    manifest = dict(version=version, commit=commit, binary_sha256=binary_sha, image_id=image_id,
-                    archive_sha256=sha(archive), image_sha256=sha(out / "image.tar"),
+    digests = {name: sha(out / name) for name in release_archives(version)}
+    manifest = dict(version=version, commit=commit, binary_sha256=binary_sha, image_id=image_id, archives=digests,
+                    archive_sha256=digests[archive.name], image_sha256=sha(out / "image.tar"),
                     deploy_sha256=sha(out / "deploy.py"), migrations=migrations, compatibility=rules)
-    (out / "checksums.txt").write_bytes(f"{manifest['archive_sha256']}  {archive.name}\n".encode())
+    (out / "checksums.txt").write_bytes(checksums(digests).encode())
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
 
@@ -124,10 +137,14 @@ def build(commit, version, out):
 def validate(out, commit, version):
     m = json.loads((out / "manifest.json").read_bytes())
     require((m["commit"], m["version"]) == (commit, version), "build belongs to another commit")
-    for name, key in ((archive_name(version), "archive"), ("image.tar", "image"), ("deploy.py", "deploy")):
+    digests = m["archives"]
+    require(set(digests) == set(release_archives(version)), "wrong release matrix")
+    require(m["archive_sha256"] == digests[archive_name(version)], "deployment archive mismatch")
+    for name, digest in digests.items():
+        require(sha(out / name) == digest, "wrong checksum: " + name)
+    for name, key in (("image.tar", "image"), ("deploy.py", "deploy")):
         require(sha(out / name) == m[key + "_sha256"], "wrong checksum: " + name)
-    require((out / "checksums.txt").read_text().strip() == m["archive_sha256"] + "  " + archive_name(version),
-            "invalid checksums.txt")
+    require((out / "checksums.txt").read_bytes() == checksums(digests).encode(), "invalid checksums.txt")
     require((out / "deploy.py").read_bytes() == subprocess.check_output(
         ["git", "show", commit + ":tools/klno/deploy.py"], cwd=ROOT), "deploy helper not from release commit")
     return m
@@ -195,13 +212,13 @@ def publish(out, m, notes, lease):
         release = matches[0]
         if not release["draft"]:
             return verify_release(api, out, m, notes)
-        require(release["target_commitish"] == commit and release["body"] == notes.strip()
+        require(release["target_commitish"] == commit and release["body"].replace("\r\n", "\n") == notes.strip()
                 and not release["prerelease"], "conflicting draft")
     else:
         release = api("releases", "POST", dict(tag_name=tag, target_commitish=commit, name="Sub2API " + tag,
                                              body=notes.strip(), draft=True))
     rid = release["id"]
-    assets = [out / archive_name(version), out / "checksums.txt"]
+    assets = [out / name for name in release_archives(version) + ["checksums.txt"]]
     existing = {a["name"]: a for a in release["assets"]}
     require(existing.keys() <= {a.name for a in assets}, "unexpected draft assets")
     for asset in assets:
@@ -223,7 +240,9 @@ def verify_release(api, out, m, notes=None):
     check_origin()
     check_refs(m["commit"], "refs/tags/" + tag)
     assets = {a["name"]: a["digest"] for a in release["assets"] if a["state"] == "uploaded"}
-    for name in (archive_name(m["version"]), "checksums.txt"):
+    expected = release_archives(m["version"]) + ["checksums.txt"]
+    require(set(assets) == set(expected), "unexpected published assets")
+    for name in expected:
         require(assets.get(name) == "sha256:" + sha(out / name), "published checksum mismatch: " + name)
     print("Verified:", release["html_url"], flush=True)
 

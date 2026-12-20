@@ -40,12 +40,4 @@ python3 tools/check_pnpm_audit_exceptions.py --audit /tmp/audit.json --exception
 )
 pnpm --dir frontend run build
 test -s backend/internal/web/dist/index.html
-(
-    cd backend
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -tags=embed \
-      -ldflags="-s -w -X main.Commit=$COMMIT -X main.Date=$BUILD_DATE -X main.BuildType=release" \
-      -o /tmp/sub2api ./cmd/server
-)
-/tmp/sub2api --version 2>&1 | grep -F "Sub2API $VERSION (commit: $COMMIT,"
-cp /tmp/sub2api /out/sub2api
-tar -czf "/out/sub2api_${VERSION}_linux_amd64.tar.gz" LICENSE README*.md deploy -C /tmp sub2api
+python3 tools/klno/package_matrix.py
