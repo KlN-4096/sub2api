@@ -102,6 +102,9 @@ func TestOpenAIQuotaRefreshRevokedToken(t *testing.T) {
 			if tc.shadow {
 				id = shadow.ID
 			}
+			// The runtime block uses the outbound snapshot, not the repository
+			// row that the conditional write below changes to StatusError.
+			requestOwner := snapshotOpenAIOutboundAccount(owner)
 			usage, err := query(context.Background(), id)
 			require.Nil(t, usage)
 			require.Equal(t, tc.status, infraerrors.Code(err))
@@ -121,7 +124,8 @@ func TestOpenAIQuotaRefreshRevokedToken(t *testing.T) {
 				require.False(t, owner.Schedulable)
 				require.Contains(t, owner.ErrorMessage, "401")
 				require.NotContains(t, owner.ErrorMessage, "private-id")
-				require.Equal(t, []*Account{owner}, blocker.accounts)
+				require.Equal(t, []*Account{requestOwner}, blocker.accounts)
+				require.Equal(t, []string{"token_revoked"}, blocker.reasons)
 				require.NotContains(t, cache.tokens, key)
 			} else {
 				require.Empty(t, infraerrors.FromError(err).Metadata)
