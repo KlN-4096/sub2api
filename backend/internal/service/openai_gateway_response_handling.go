@@ -17,6 +17,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/upstreamrecord"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
@@ -62,10 +63,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	}
 	firstOutputTimeout := time.Duration(0)
 	if account != nil && account.Platform == PlatformOpenAI {
-		firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffort)
+		firstOutputTimeout = s.openAIHTTPFirstOutputTimeout(c, reasoningEffort)
 	}
 	guardFirstOutput := firstOutputTimeout > 0
+	longFirstOutput := guardFirstOutput && isExplicitOpenAICompactContext(c)
 	stageFirstOutput := account != nil && account.Platform == PlatformOpenAI
+	recording := upstreamrecord.HTTPBodyCapture(resp)
 	var attemptResponseHeaders http.Header
 	if stageFirstOutput {
 		if s.responseHeaderFilter != nil {
@@ -226,8 +229,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 
 	var firstOutputTimer *time.Timer
 	var firstOutputCh <-chan time.Time
+	firstOutputStart := startTime
 	if firstOutputTimeout > 0 {
-		remaining := time.Until(gatewayPoolFirstOutputStart(ctx, startTime).Add(firstOutputTimeout))
+		firstOutputStart = gatewayPoolFirstOutputStart(ctx, startTime)
+		remaining := time.Until(firstOutputStart.Add(firstOutputTimeout))
 		if remaining <= 0 {
 			remaining = time.Nanosecond
 		}
@@ -265,6 +270,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	sawResponseFailed := false
 	terminalEventType := ""
 	responsesSemanticOutputSeen := false
+	toolStarted := false
 	capacityFailoverSuppressedLogged := false
 	failedMessage := ""
 	clientOutputStarted := false
@@ -280,6 +286,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	pendingSSEEventType := ""
 	eventInProgress := false
 	eventStartsClientOutput := false
+	eventStartsWork := false
 	eventStartsTTFTOutput := false
 	eventShouldFlush := false
 	handlePendingWriteError := func(err error) {
@@ -321,7 +328,16 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			firstOutputScanGuard.Store(false)
 			firstOutputProgressObserved = true
 			stopFirstOutputTimer()
+		} else if eventStartsWork && firstOutputTimer != nil && !longFirstOutput {
+			// Only extend the absolute deadline once, after a complete work
+			// event. Neither repeated metadata nor partial frames buy more time.
+			longFirstOutput = true
+			if firstOutputTimeout < openAIWorkBudget {
+				firstOutputTimeout = openAIWorkBudget
+				firstOutputTimer.Reset(time.Until(firstOutputStart.Add(firstOutputTimeout)))
+			}
 		}
+		eventStartsWork = false
 		if completedTTFTEvent && firstTokenMs == nil {
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms
@@ -580,6 +596,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				suppressCurrentEvent = true
 			}
 			observer.ObserveOpenAI(dataBytes, eventType)
+			toolStarted = toolStarted || openAIStreamToolStarted(eventType, dataBytes)
 			firstFrame.observe(data, eventType, startTime)
 			// 初始上游 data 的 type 只解析一次：原始值保持终止事件的精确匹配，规范化值供后续分支复用。
 			if openAIStreamEventIsTerminalWithType(data, eventType) {
@@ -632,6 +649,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					})
 				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
+				if stageFirstOutput && (toolStarted || openAIUsageHasTokens(usage)) && isOpenAIUpstreamCapacityShedEvent(dataBytes) {
+					outputStarted = true
+				}
 				if !outputStarted && !cyberHit {
 					if compactErr := newOpenAICompactFallbackSignal(c, dataBytes, failedMessage); compactErr != nil {
 						sawFailedEvent = true
@@ -692,6 +712,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 						return
 					}
 				}
+				markLargeOpenAIStreamFailure(c, eventType, dataBytes, failedMessage)
 				forceFlushFailedEvent = true
 				sawFailedEvent = true
 				failedRequestScoped = isOpenAIStreamDeterministicClientError(dataBytes, failedMessage)
@@ -770,6 +791,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			startsTTFTOutput := openAIStreamDataStartsTTFT(data, eventType, forceFlushFailedEvent, ttftMode)
 			if stageFirstOutput {
 				eventStartsClientOutput = eventStartsClientOutput || startsClientOutput
+				if firstOutputTimer != nil && !startsClientOutput && !suppressCurrentEvent {
+					eventStartsWork = eventStartsWork || openAIWorkProgress(eventType, dataBytes)
+				}
 				eventStartsTTFTOutput = eventStartsTTFTOutput || startsTTFTOutput
 				if startsClientOutput {
 					firstOutputScanGuard.Store(false)
@@ -792,6 +816,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				!sawFailedEvent && !responsesSemanticOutputSeen && !clientOutputStarted &&
 				openAIResponsesCompletedEventIsEmpty(dataBytes, usage) {
 				sawTerminalEvent = true
+				recording.MarkFailure("empty_completed")
 				streamEarlyErr = newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID)
 				return
 			}
@@ -922,6 +947,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			// Codex bare error 序列（error 后可能跟 response.failed 或翻盘的 completed）
 			// 必须继续读取，不适用提前结束。
 			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError) {
+				recording.ClosingAfterTerminal(terminalEventType)
 				return finalizeStream()
 			}
 		}
@@ -1026,6 +1052,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			// Codex bare error 序列（error 后可能跟 response.failed 或翻盘的 completed）
 			// 必须继续读取，不适用提前结束。
 			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError) {
+				recording.ClosingAfterTerminal(terminalEventType)
 				_ = resp.Body.Close()
 				return finalizeStream()
 			}
@@ -1036,6 +1063,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
 				}
 				return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+			}
+			if longFirstOutput && firstOutputTimer != nil && !sawBareError {
+				// The ordinary data-idle timer (180s by default) must not
+				// preempt a silent compaction. The absolute first-output timer
+				// still fires; normal idle checks resume once output starts.
+				intervalTimer.Reset(streamInterval)
+				continue
 			}
 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
 			if remaining := streamInterval - time.Since(lastRead); remaining > 0 {
@@ -1050,6 +1084,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if clientDisconnected {
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete after timeout")
 			}
+			recording.MarkFailure("stream_timeout")
 			logger.LegacyPrintf("service.openai_gateway", "Stream data interval timeout: account=%d model=%s interval=%s", account.ID, originalModel, streamInterval)
 			// 处理流超时，可能标记账户为临时不可调度或错误状态
 			if s.rateLimitService != nil {
@@ -1067,6 +1102,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				// switch, so one stalled request cannot walk the whole pool and apply
 				// HandleStreamTimeout to every account it touches.
 				failoverErr.SafeToFailoverAfterWrite = true
+				if toolStarted || openAIUsageHasTokens(usage) {
+					failoverErr.NextAccountAction = NextAccountStop
+				}
 				return resultWithUsage(), failoverErr
 			}
 			// Grok: short cool + account failover when no client-visible bytes
@@ -1091,15 +1129,22 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				_ = resp.Body.Close()
 				return finalizeStream()
 			}
+			recording.MarkFailure("first_output_timeout")
 			_ = resp.Body.Close()
 			for ev := range events {
 				markEventProcessed(ev)
 			}
-			return resultWithUsage(), s.newOpenAIFirstOutputTimeoutError(
+			timeoutErr := s.newOpenAIFirstOutputTimeoutError(
 				ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
-				startTime, originalModel, reasoningEffort,
+				firstOutputStart, originalModel, reasoningEffort,
 				firstOutputTimeout, "semantic_output", resp.Header,
 			)
+			// A buffered tool start or reported usage is not visible output,
+			// but switching accounts here could execute the same work twice.
+			if toolStarted || openAIUsageHasTokens(usage) {
+				timeoutErr.NextAccountAction = NextAccountStop
+			}
+			return resultWithUsage(), timeoutErr
 
 		case <-keepaliveCh:
 			if clientDisconnected || failureDelivered {

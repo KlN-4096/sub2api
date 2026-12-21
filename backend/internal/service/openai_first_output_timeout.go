@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/upstreamrecord"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -25,6 +27,7 @@ const (
 	openAIFirstOutputScannerFramingAllowance = 64
 	openAIFirstOutputGuardQueueSize          = 1
 	openAIDefaultStreamQueueSize             = 16
+	openAIWorkBudget                         = 5 * time.Minute
 )
 
 var (
@@ -246,6 +249,26 @@ func (s *OpenAIGatewayService) openAIFirstOutputTimeout(reasoningEffort string) 
 	return time.Duration(seconds) * time.Second
 }
 
+// Both the header guard and SSE reader use the same deadline for this
+// attempt. Preserve disabled guards and any longer explicit configuration.
+func (s *OpenAIGatewayService) openAIHTTPFirstOutputTimeout(c *gin.Context, effort string) time.Duration {
+	timeout := s.openAIFirstOutputTimeout(effort)
+	if timeout > 0 && timeout < openAIWorkBudget && isExplicitOpenAICompactContext(c) {
+		return openAIWorkBudget
+	}
+	return timeout
+}
+
+func openAIWorkProgress(eventType string, payload []byte) bool {
+	switch eventType {
+	case "response.output_item.added", "response.output_item.done":
+		return gjson.GetBytes(payload, "item.type").String() == "reasoning" || openAIStreamToolStarted(eventType, payload)
+	case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
+		return true
+	}
+	return openAIStreamToolStarted(eventType, payload)
+}
+
 // newOpenAIFirstOutputTimeoutError records the timeout as an upstream attempt
 // and returns the failover error. proxyID/proxyName are supplied by the caller
 // because the same deadline is enforced over HTTP and WebSocket transports,
@@ -297,7 +320,7 @@ type openAIFirstOutputHeaderGuard struct {
 	mu             sync.Mutex
 	closed         bool
 	preparedBudget *gatewayPoolFirstOutputBudget
-	cancel         context.CancelFunc
+	cancel         context.CancelCauseFunc
 	release        context.CancelFunc
 	timer          *time.Timer
 	fired          chan struct{}
@@ -309,7 +332,7 @@ func newOpenAIFirstOutputHeaderGuard(
 	release context.CancelFunc,
 	deadline time.Time,
 ) (context.Context, *openAIFirstOutputHeaderGuard) {
-	guardedCtx, cancel := context.WithCancel(ctx)
+	guardedCtx, cancel := context.WithCancelCause(ctx)
 	guard := &openAIFirstOutputHeaderGuard{cancel: cancel, release: release, fired: make(chan struct{})}
 	guard.armLocked(deadline)
 	return guardedCtx, guard
@@ -321,8 +344,8 @@ func (g *openAIFirstOutputHeaderGuard) armLocked(deadline time.Time) {
 		remaining = time.Nanosecond
 	}
 	g.timer = time.AfterFunc(remaining, func() {
+		g.cancel(upstreamrecord.ErrFirstOutputTimeout)
 		close(g.fired)
-		g.cancel()
 	})
 }
 
@@ -345,7 +368,7 @@ func (g *openAIFirstOutputHeaderGuard) close() {
 			g.timer.Stop()
 		}
 		g.mu.Unlock()
-		g.cancel()
+		g.cancel(nil)
 		g.release()
 	})
 }

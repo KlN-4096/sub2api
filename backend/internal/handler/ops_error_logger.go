@@ -1143,6 +1143,16 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			}
 		}
 		if status < 400 {
+			if marker, ok := service.GetOpsStreamError(c); ok {
+				// Prefer the gateway's own admission result over a synthetic
+				// response.failed, and a parsed failure over truncated JSON.
+				local := marker.RequestScoped && (marker.Code == gatewayConcurrencyLimitCode || marker.Code == gatewayQueueFullCode)
+				truncated := marker.CountTowardsSLA && parsed.StreamFailure && parsed.Code == "" &&
+					(parsed.Message == "upstream stream failed" || parsed.Message == "")
+				if local || truncated {
+					parsed.StreamFailure = false
+				}
+			}
 			if parsed.StreamFailure {
 				status = inferStreamFailureStatus(c, parsed)
 				if service.IsOpsRequestScopedError(c) && status >= http.StatusInternalServerError {
@@ -2095,6 +2105,8 @@ func inferStreamFailureStatus(_ *gin.Context, parsed parsedOpsError) int {
 		return parsed.StatusCode
 	}
 	switch strings.TrimSpace(parsed.Code) {
+	case "first_output_timeout":
+		return http.StatusGatewayTimeout
 	case "rate_limit_exceeded":
 		return http.StatusTooManyRequests
 	case "permission_denied", "permission_error", "insufficient_permissions", "cyber_policy", "content_policy":

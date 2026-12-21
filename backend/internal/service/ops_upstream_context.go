@@ -500,8 +500,9 @@ type OpsUpstreamErrorEvent struct {
 	DroppedEarlierAttempts int `json:"dropped_earlier_attempts,omitempty"`
 
 	// Outcome
-	UpstreamStatusCode int    `json:"upstream_status_code,omitempty"`
-	UpstreamRequestID  string `json:"upstream_request_id,omitempty"`
+	UpstreamStatusCode   int    `json:"upstream_status_code,omitempty"`
+	UpstreamRequestID    string `json:"upstream_request_id,omitempty"`
+	UpstreamRetryAfterMs int64  `json:"upstream_retry_after_ms,omitempty"`
 
 	// UpstreamURL is the actual upstream URL that was called (host + path, query/fragment stripped).
 	// Helps debug 404/routing errors by showing which endpoint was targeted.

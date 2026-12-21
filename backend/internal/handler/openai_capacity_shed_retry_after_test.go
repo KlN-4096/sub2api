@@ -55,6 +55,7 @@ func TestOpenAIGatewayHandlerResponses_LongOverloadRetryAfterSwitchesImmediately
 	_, accountIDs, _ := upstream.snapshot()
 	require.Equal(t, []int64{1, 2}, accountIDs)
 	require.Equal(t, http.StatusOK, rec.Code)
+	require.Empty(t, rec.Header().Get("Retry-After"))
 	require.Equal(t, "completed", gjson.GetBytes(rec.Body.Bytes(), "status").String())
 }
 
@@ -88,4 +89,5 @@ func TestOpenAIGatewayHandlerResponses_AllAccountsLongOverloadFailsFast503(t *te
 	require.Equal(t, []int64{1, 2}, accountIDs)
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	require.Contains(t, gjson.GetBytes(rec.Body.Bytes(), "error.message").String(), "servers are currently overloaded")
+	require.Equal(t, "300", rec.Header().Get("Retry-After"), "only the exhausted 503 should convey the capped backoff")
 }

@@ -54,7 +54,7 @@ func startGatewayPoolFirstOutputGuard(ctx context.Context) {
 
 func newGatewayPoolFirstOutputGuard(ctx context.Context, budget *gatewayPoolFirstOutputBudget,
 ) (context.Context, *openAIFirstOutputHeaderGuard) {
-	guarded, cancel := context.WithCancel(ctx)
+	guarded, cancel := context.WithCancelCause(ctx)
 	guard := &openAIFirstOutputHeaderGuard{
 		cancel: cancel, release: func() {}, fired: make(chan struct{}), preparedBudget: budget,
 	}
