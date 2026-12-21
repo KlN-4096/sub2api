@@ -116,16 +116,37 @@ func TestOpsErrorLoggerMiddleware_OpenAINonStreamingSSEDeterministic400Attribute
 }
 
 func TestOpsErrorLoggerMiddleware_OpenAIStreamingDeterministic400CodeOnlyAttributedToClient(t *testing.T) {
+	padding := strings.Repeat("x", 2*opsTerminalSSEFrameProbeLimit)
+	for _, tc := range []struct {
+		name, padding         string
+		dataOnly, passthrough bool
+	}{
+		{name: "small"},
+		{name: "large", padding: padding},
+		{name: "large data only", padding: padding, dataOnly: true},
+		{name: "large passthrough", padding: padding, passthrough: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkStreamingInvalidPrompt(t, tc.padding, tc.dataOnly, tc.passthrough)
+		})
+	}
+}
+
+func checkStreamingInvalidPrompt(t *testing.T, padding string, dataOnly, passthrough bool) {
+	t.Helper()
 	setupOpsErrorLogTestQueue(t, 1)
 	gin.SetMode(gin.TestMode)
 
 	sseBody := strings.Join([]string{
 		"event: response.failed",
-		`data: {"type":"response.failed","response":{"id":"resp_stream_400","object":"response","model":"gpt-5.4","status":"failed","output":[],"error":{"code":"invalid_prompt","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}}`,
+		`data: {"type":"response.failed","response":{"id":"resp_stream_400","object":"response","model":"gpt-5.4","status":"failed","output":[],"padding":"` + padding + `","error":{"code":"invalid_prompt","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}}`,
 		"",
 		"data: [DONE]",
 		"",
 	}, "\n")
+	if dataOnly {
+		sseBody = strings.TrimPrefix(sseBody, "event: response.failed\n")
+	}
 
 	svc := newTestOpenAIGatewayServiceForHandler(&staticOpenAIHTTPUpstream{resp: &http.Response{
 		StatusCode: http.StatusOK,
@@ -141,6 +162,7 @@ func TestOpsErrorLoggerMiddleware_OpenAIStreamingDeterministic400CodeOnlyAttribu
 			ID:          14306,
 			Platform:    service.PlatformOpenAI,
 			Type:        service.AccountTypeOAuth,
+			Extra:       map[string]any{"openai_passthrough": passthrough},
 			Status:      service.StatusActive,
 			Schedulable: true,
 			Credentials: map[string]any{"access_token": "tok-test"},
