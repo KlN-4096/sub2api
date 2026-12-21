@@ -1383,16 +1383,22 @@ func openAIStreamToolStarted(eventType string, payload []byte) bool {
 // Preserve a structured diagnosis before the bounded Ops writer sees only
 // a truncated prefix. Never save the large response object or mark a hidden
 // retry/bare error as the client's terminal outcome.
-func markLargeOpenAIStreamFailure(c *gin.Context, eventType string, data []byte, message string) {
+func markLargeOpenAIStreamFailure(c *gin.Context, eventType string, data []byte, message string, requestScoped bool) {
 	if eventType != "response.failed" || len(data) < OpsErrorLogQueueBodyMaxBytes {
 		return
 	}
-	errType := strings.TrimSpace(gjson.GetBytes(data, "response.error.type").String())
-	if errType == "" {
-		errType = "upstream_error"
+	// A truncated frame may leave only this marker. Preserve the full-frame
+	// classification even when the provider supplied a code but no error type.
+	errType, status := openAIUpstreamClientErrorFallbackType, http.StatusBadRequest
+	if !requestScoped {
+		errType = strings.TrimSpace(gjson.GetBytes(data, "response.error.type").String())
+		if errType == "" {
+			errType = "upstream_error"
+		}
+		status = openAIStreamFailedEventSemanticStatus(data, message)
 	}
 	MarkOpsStreamFailure(c, truncateString(errType, 64), truncateString(openAIStreamFailedEventErrorCode(data), 128),
-		truncateString(sanitizeUpstreamErrorMessage(message), 1024), openAIStreamFailedEventSemanticStatus(data, message))
+		truncateString(sanitizeUpstreamErrorMessage(message), 1024), status)
 }
 
 func openAIStreamAddedEventStartsClientOutput(payload []byte, eventType string) bool {
@@ -2678,10 +2684,10 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 						return resultWithUsage(), fmt.Errorf("upstream response failed: passthrough rule matched message=%s", errMsg)
 					}
 				}
-				markLargeOpenAIStreamFailure(c, eventType, dataBytes, failedMessage)
 				forceFlushFailedEvent = true
 				sawFailedEvent = true
 				failedRequestScoped = isOpenAIStreamDeterministicClientError(dataBytes, failedMessage)
+				markLargeOpenAIStreamFailure(c, eventType, dataBytes, failedMessage, failedRequestScoped)
 			}
 			if trimmedData == "[DONE]" {
 				sawDone = true

@@ -712,10 +712,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 						return
 					}
 				}
-				markLargeOpenAIStreamFailure(c, eventType, dataBytes, failedMessage)
 				forceFlushFailedEvent = true
 				sawFailedEvent = true
 				failedRequestScoped = isOpenAIStreamDeterministicClientError(dataBytes, failedMessage)
+				markLargeOpenAIStreamFailure(c, eventType, dataBytes, failedMessage, failedRequestScoped)
 				terminalFailurePending = !codexFailureTerminal || eventType == "response.failed"
 			}
 			if normalizedData, normalized := normalizeCompletedImageGenerationStatus(dataBytes); normalized {
