@@ -109,6 +109,12 @@ type observedBody struct {
 	trailers  func() http.Header
 }
 
+// A first-output guard cancels the request like a client disconnect. Keep the
+// cause distinct even if the transport returns only context.Canceled.
+var ErrFirstOutputTimeout = errors.New("gateway first output timeout")
+
+type responseCaptureKey struct{}
+
 const httpObservationCloseGrace = 5 * time.Second
 
 // A RoundTripper may return a response before its request-body goroutine has
@@ -184,6 +190,7 @@ func (b *observedBody) Read(p []byte) (int, error) {
 		defer release()
 	}
 	n, err := b.body.Read(p)
+	closedAfterSuccess := err != nil && b.response && b.c.completedClose.Load()
 	if n > 0 {
 		b.c.Data(b.stream, p[:n])
 	}
@@ -195,7 +202,7 @@ func (b *observedBody) Read(p []byte) (int, error) {
 		if b.eof.Load() && b.trailers != nil {
 			b.c.Note(b.stream+"_trailers", Headers(b.trailers()))
 		}
-		if !b.eof.Load() && !errors.Is(err, context.Canceled) {
+		if !b.eof.Load() && !errors.Is(err, context.Canceled) && !closedAfterSuccess {
 			b.c.MarkFailure(b.stream + "_read_error")
 		}
 		if b.response {
@@ -271,6 +278,9 @@ func PrepareHTTP(c *Capture, request *http.Request) (*http.Request, func(*http.R
 		}
 	}
 	return out, func(response *http.Response, err error) (*http.Response, error) {
+		if errors.Is(context.Cause(request.Context()), ErrFirstOutputTimeout) {
+			c.MarkFailure("first_output_timeout")
+		}
 		if response != nil {
 			c.observeHeaders(request, response)
 			c.Note("response_headers", map[string]any{
@@ -295,6 +305,15 @@ func PrepareHTTP(c *Capture, request *http.Request) (*http.Request, func(*http.R
 		if response == nil || response.Body == nil || response.Body == http.NoBody {
 			observation.endBody(true, "no_response_body")
 			return response, nil
+		}
+		// Carry this attempt's capture through context/usage/relay body
+		// wrappers. Never attach it to the shared downstream request.
+		if c.Rolling() {
+			req := response.Request
+			if req == nil {
+				req = request
+			}
+			response.Request = req.WithContext(context.WithValue(req.Context(), responseCaptureKey{}, c))
 		}
 		response.Body = &observedBody{body: response.Body, c: c, stream: "response_body", ctx: request.Context(), exchange: observation, response: true, trailers: func() http.Header { return response.Trailer }}
 		return response, err

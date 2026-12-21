@@ -53,6 +53,18 @@ func writeOpenAIContextLengthExceededError(c *gin.Context, statusCode int, messa
 	})
 }
 
+func openAIAudioLimitHint(statusCode int, code, message string) (string, string) {
+	if statusCode != http.StatusBadRequest || !strings.EqualFold(strings.TrimSuffix(message, "."), "The combined audio input is too large") {
+		return code, message
+	}
+	// This limit applies to the whole history. Never drop prior turns,
+	// truncate audio, or issue another paid inference to work around it.
+	if code == "" {
+		code = "audio_input_too_large"
+	}
+	return code, strings.TrimSuffix(message, ".") + ". Send a shorter clip or start a new conversation without earlier audio."
+}
+
 func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte, upstreamMsg string) {
 	errType := strings.TrimSpace(gjson.GetBytes(body, "error.type").String())
 	if errType == "" {
@@ -63,6 +75,7 @@ func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte,
 	if message == "" {
 		message = openAIUpstreamClientErrorFallbackMessage
 	}
+	code, message = openAIAudioLimitHint(statusCode, code, message)
 	if isOpenAISSEStreamCommitted(c) {
 		sseCode := code
 		if sseCode == "" {
@@ -81,7 +94,6 @@ func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte,
 	if param := strings.TrimSpace(gjson.GetBytes(body, "error.param").String()); param != "" {
 		errorPayload["param"] = param
 	}
-
 	c.JSON(statusCode, gin.H{"error": errorPayload})
 }
 

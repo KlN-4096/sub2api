@@ -434,14 +434,16 @@ func buildOpenAIWSHTTPBridgeErrorEvent(statusCode int, message string) []byte {
 	if message == "" {
 		message = "upstream request failed"
 	}
+	code, message := openAIAudioLimitHint(statusCode, "", message)
+	errorPayload := gin.H{"type": "upstream_error", "message": message}
+	if code != "" {
+		errorPayload["code"] = code
+	}
 	event := map[string]any{
 		"type":            "error",
 		"sequence_number": 0,
 		"status":          statusCode,
-		"error": map[string]any{
-			"type":    "upstream_error",
-			"message": message,
-		},
+		"error":           errorPayload,
 	}
 	body, err := json.Marshal(event)
 	if err != nil {
@@ -855,6 +857,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	pendingClientMessages := make([][]byte, 0, 4)
 	pendingClientMessageBytes := int64(0)
 	capacityFailoverSuppressedLogged := false
+	toolStarted := false
 	clientDisconnected := false
 	officialOpenAIResponses := account != nil && account.Platform == PlatformOpenAI
 	bareErrorPending := false
@@ -986,6 +989,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			upstreamMessage = normalized
 		}
 		eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
+		toolStarted = toolStarted || openAIStreamToolStarted(eventType, upstreamMessage)
 		if recording != nil && (eventType == "error" || isOpenAIWSTerminalEvent(eventType)) {
 			recording.ObserveTerminal(eventType)
 		}
@@ -1070,6 +1074,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				}
 			}
 			requestScopedCapacity := isOpenAIUpstreamCapacityShedEvent(upstreamMessage)
+			if officialOpenAIResponses && requestScopedCapacity && (toolStarted || openAIUsageHasTokens(&usage)) {
+				shouldFailover = false
+			}
 			if account.Platform == PlatformGrok && eventType == "error" {
 				// SSE error events do not carry an HTTP status. The local status
 				// mapper therefore defaults unknown xAI codes (for example
@@ -1193,6 +1200,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			return resultWithUsage(), upstreamEventErr
 		}
 		if isOpenAIWSTerminalEvent(eventType) && !bareErrorPending {
+			recording.ClosingAfterTerminal(eventType)
 			if eventType == "response.failed" {
 				upstreamTerminalEvent = "response.failed"
 			} else {

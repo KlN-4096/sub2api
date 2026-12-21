@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/upstreamrecord"
 	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -62,6 +63,78 @@ func readOpenAIRecordingEvents(t *testing.T, svc *OpenAIGatewayService, opts ups
 		require.NoError(t, err)
 	}
 	return events
+}
+
+// Reading beyond the successful terminal blocks until the gateway itself
+// closes the body. The transport reports a read error to that in-flight read.
+type recordingTerminalBody struct {
+	sent   bool
+	closed chan struct{}
+}
+
+func (b *recordingTerminalBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		return copy(p, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"), nil
+	}
+	<-b.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (b *recordingTerminalBody) Close() error {
+	close(b.closed)
+	return nil
+}
+
+func TestOpenAIRecordingGatewayStreamOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name, pool, failure string
+	}{
+		{"semantic-timeout", "error", "first_output_timeout"},
+		{"completed", "normal", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, opts, account := openAIRecordingFixture(t)
+			opts.ErrorMaxBytes = 1 << 20
+			svc.openaiRecording = upstreamrecord.New(opts)
+			svc.cfg = &config.Config{Gateway: config.GatewayConfig{OpenAIFirstOutputTimeoutSeconds: 1, MaxLineSize: defaultMaxLineSize}}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", nil)
+			resp, err := svc.recordOpenAIHTTP(account, c.Request, "inference", func(req *http.Request) (*http.Response, error) {
+				var body io.ReadCloser = &recordingTerminalBody{closed: make(chan struct{})}
+				if tc.failure != "" {
+					body = stalledKeepaliveResponse().Body
+				}
+				return &http.Response{Request: req, Body: body, Header: http.Header{"Content-Type": {"text/event-stream"}}, StatusCode: 200}, nil
+			})
+			require.NoError(t, err)
+			resp.Body = &openAIRequestContextReadCloser{ReadCloser: resp.Body, cleanup: cancel}
+			_, err = svc.handleStreamingResponse(t.Context(), resp, c, account, time.Now(), "model", "model")
+			if tc.failure != "" {
+				var failover *UpstreamFailoverError
+				require.ErrorAs(t, err, &failover)
+				require.Equal(t, http.StatusGatewayTimeout, failover.StatusCode)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NoError(t, resp.Body.Close())
+			require.Eventually(t, func() bool {
+				files, _ := filepath.Glob(filepath.Join(opts.Directory, "*.oaicapture"))
+				return len(files) == 1
+			}, 3*time.Second, 10*time.Millisecond)
+			events := readOpenAIRecordingEvents(t, svc, opts)
+			require.NotEmpty(t, events)
+			var summary upstreamrecord.Summary
+			require.NoError(t, json.Unmarshal(events[len(events)-1].Details, &summary))
+			require.True(t, summary.RecordingComplete)
+			require.Equal(t, tc.failure, summary.Failure)
+			files, err := filepath.Glob(filepath.Join(opts.Directory, "*."+tc.pool+".oaicapture"))
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+		})
+	}
 }
 
 func TestOpenAIRecordingPolicyDefaultOffAndFreshDisable(t *testing.T) {
