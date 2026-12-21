@@ -211,6 +211,96 @@ func TestRecorderRollingQueueLossStillReportsError(t *testing.T) {
 	require.True(t, bytes.HasPrefix(s.ErrorPreview, []byte("private-prompt")))
 }
 
+func TestRecorderRollingBurstPreservesReconnectAndTerminal(t *testing.T) {
+	opts := rollingOptions(t)
+	r := New(opts)
+	// Model a full-history replay and a second turn overlapping the writer.
+	// No reader drains the queue while the two client frames are submitted.
+	r.once.Do(func() {})
+	payload := bytes.Repeat([]byte("x"), 22_543_798)
+	for i := range 2 {
+		c := r.Begin(1, nil)
+		c.StartWSTurn()
+		c.DataEvent("ws_send", payload, map[string]int{"frame": i})
+		frame := []byte(`{"type":"response.completed"}`)
+		c.ObserveWS(frame)
+		c.DataEvent("ws_receive", frame, map[string]int{"frame": i})
+		c.Finish("ws_terminal")
+	}
+	payload[0] = 'y'
+	go r.run()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	require.NoError(t, r.Close(ctx))
+	require.Zero(t, r.queuedBytes.Load())
+	files := poolFiles(t, opts, "normal")
+	require.Len(t, files, 2)
+	for _, file := range files {
+		s, events := readCapture(t, opts, file)
+		require.True(t, s.RecordingComplete, "a single large frame must not lose the reply")
+		var sent int
+		for _, e := range events {
+			if e.Kind == "ws_send" {
+				require.Equal(t, byte('x'), e.Data[0])
+				sent += len(e.Data)
+			}
+		}
+		require.Equal(t, len(payload), sent)
+		require.Equal(t, "ws_receive", events[len(events)-2].Kind)
+	}
+}
+
+func TestRecorderRollingOversizedInputRetainsFailureEvidence(t *testing.T) {
+	opts := rollingOptions(t)
+	r := New(opts)
+	r.once.Do(func() {})
+	c := r.Begin(1, nil)
+	// Simulate other captures occupying the entire input allowance while
+	// the writer is paused. Only the reserved reply space remains.
+	const occupied = queueBytes - replyReserveBytes
+	r.queuedBytes.Store(occupied)
+	c.Data("request_body", make([]byte, chunkBytes))
+	c.observeHeaders(&http.Request{}, &http.Response{StatusCode: 400})
+	c.Data("response_body", []byte(`{"error":"synthetic"}`))
+	c.Finish("eof")
+	r.queuedBytes.Add(-occupied)
+	go r.run()
+	closeRecording(t, r)
+	files := poolFiles(t, opts, "error")
+	require.Len(t, files, 1)
+	s, events := readCapture(t, opts, files[0])
+	require.False(t, s.RecordingComplete)
+	require.Positive(t, s.LostEvents)
+	require.Equal(t, int64(chunkBytes), s.ObservedBytes["request_body"])
+	require.Equal(t, "response_body", events[len(events)-2].Kind)
+	require.Zero(t, r.queuedBytes.Load())
+}
+
+func TestRecorderRollingHeaderDeadlineIsNotClientCancellation(t *testing.T) {
+	for _, cause := range []error{ErrFirstOutputTimeout, context.Canceled} {
+		opts := rollingOptions(t)
+		r := New(opts)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.invalid/responses", nil)
+		require.NoError(t, err)
+		_, err = HTTP(r.Begin(1, nil), req, func(*http.Request) (*http.Response, error) {
+			cancel(cause)
+			return nil, context.Canceled
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		closeRecording(t, r)
+		if cause == ErrFirstOutputTimeout {
+			files := poolFiles(t, opts, "error")
+			require.Len(t, files, 1)
+			s, _ := readCapture(t, opts, files[0])
+			require.Equal(t, "first_output_timeout", s.Failure)
+		} else {
+			require.Empty(t, poolFiles(t, opts, "error"))
+			require.Len(t, poolFiles(t, opts, "normal"), 1)
+		}
+	}
+}
+
 func TestRecorderRollingTransportAndReadErrors(t *testing.T) {
 	opts := rollingOptions(t)
 	r := New(opts)

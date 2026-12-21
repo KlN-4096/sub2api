@@ -1270,6 +1270,34 @@ func TestProxyOpenAIWSHTTPBridgeTurnStagesMetadataAndRelaysKeepaliveBeforeCapaci
 	require.JSONEq(t, `{"type":"keepalive"}`, string(writes[0]))
 }
 
+func TestProxyOpenAIWSHTTPBridgeTurnDoesNotReplayCapacityAfterWork(t *testing.T) {
+	for _, step := range []string{
+		`{"type":"response.output_item.added","item":{"type":"function_call","arguments":""}}`,
+		`{"type":"response.in_progress","response":{"usage":{"input_tokens":500}}}`,
+	} {
+		body := "data: " + step + "\n\ndata: " + `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded","message":"Our servers are overloaded."}}}` + "\n\n"
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)),
+		}}
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+		account := &Account{ID: 13, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
+		payload := []byte(`{"type":"response.create","model":"gpt-5","input":"hi"}`)
+		var failures int
+		_, err := svc.proxyOpenAIWSHTTPBridgeTurn(
+			t.Context(), c, account, "sk-test", payload, len(payload), "gpt-5", "", "", "", "", 1, nil,
+			func(message []byte) error {
+				if gjson.GetBytes(message, "type").String() == "response.failed" {
+					failures++
+				}
+				return nil
+			})
+		require.NoError(t, err, step)
+		require.Equal(t, 1, failures)
+	}
+}
+
 func TestProxyOpenAIWSHTTPBridgeTurnDoesNotReplayCapacityAfterSemanticOutput(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	logSink, restore := captureStructuredLog(t)

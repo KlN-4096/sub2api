@@ -269,9 +269,6 @@ const openaiWSV2PassthroughModeFields = "ws_mode=passthrough ws_router=v2"
 var errOpenAIWSPassthroughFirstOutputTimeout = errors.New("openai websocket passthrough first output timeout")
 var errOpenAIWSPassthroughActiveTurnTimeout = errors.New("openai websocket passthrough active turn read timeout")
 
-// Codex's stream idle budget, applied only after the upstream starts work.
-const openAIWSWorkIdleTimeout = 5 * time.Minute
-
 type openAIWSPassthroughDeadlinePhase uint8
 
 const (
@@ -497,6 +494,12 @@ func (c *openAIWSPassthroughFirstOutputFrameConn) armDeadline(payload []byte) ui
 	if deadline.timeout <= 0 {
 		return 0
 	}
+	// A remote compaction can be silent until its final item. Detect it on
+	// this create, including an incremental turn, not on the first progress
+	// event (which may never arrive). Never carry this budget to the next turn.
+	if budget := min(openAIWorkBudget, c.activeReadTimeout); budget > deadline.timeout && HasCompactionTriggerInInput(payload) {
+		deadline.timeout = budget
+	}
 	if deadline.startedAt.IsZero() {
 		deadline.startedAt = time.Now()
 	}
@@ -539,8 +542,8 @@ func (c *openAIWSPassthroughFirstOutputFrameConn) observeUpstreamActivity(msgTyp
 	case strings.HasSuffix(eventType, ".delta") && gjson.GetBytes(payload, "delta").String() != "":
 		deadline.phase = openAIWSPassthroughDeadlinePhaseActiveRead
 		deadline.timeout = c.activeReadTimeout
-	case openAIWSWorkProgress(eventType, payload):
-		if budget := min(openAIWSWorkIdleTimeout, c.activeReadTimeout); budget > deadline.timeout {
+	case openAIWorkProgress(eventType, payload):
+		if budget := min(openAIWorkBudget, c.activeReadTimeout); budget > deadline.timeout {
 			deadline.timeout = budget
 		}
 	case eventType == "response.compaction.compacting":
@@ -551,23 +554,6 @@ func (c *openAIWSPassthroughFirstOutputFrameConn) observeUpstreamActivity(msgTyp
 	}
 	deadline.startedAt = time.Now()
 	c.mu.Unlock()
-}
-
-func openAIWSWorkProgress(eventType string, payload []byte) bool {
-	switch eventType {
-	case "response.output_item.added", "response.output_item.done":
-		switch gjson.GetBytes(payload, "item.type").String() {
-		case "reasoning", "function_call", "custom_tool_call", "web_search_call", "file_search_call",
-			"code_interpreter_call", "image_generation_call", "mcp_call":
-			return true
-		}
-	case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
-		"response.web_search_call.searching", "response.file_search_call.searching",
-		"response.code_interpreter_call.interpreting", "response.image_generation_call.generating",
-		"response.mcp_call.in_progress":
-		return true
-	}
-	return false
 }
 
 func (c *openAIWSPassthroughFirstOutputFrameConn) disarmDeadline(generation uint64) {
@@ -1576,6 +1562,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			// The handler only retains the initial response.create across
 			// account attempts. Replaying it after a later-turn timeout would
 			// duplicate the first turn, so later turns end the client session.
+			MarkOpsStreamFailure(c, "upstream_error", "first_output_timeout",
+				"OpenAI upstream produced no semantic output before the deadline", http.StatusGatewayTimeout)
 			relayErr = NewOpenAIWSClientCloseError(
 				coderws.StatusGoingAway,
 				"upstream produced no semantic output; please reconnect",
@@ -1585,6 +1573,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	}
 	var activeTurnTimeoutErr *openAIWSPassthroughActiveTurnTimeoutError
 	if errors.As(relayErr, &activeTurnTimeoutErr) {
+		MarkOpsStreamFailure(c, "upstream_error", "active_read_timeout",
+			"Upstream websocket read timed out during the turn", http.StatusGatewayTimeout)
 		relayErr = NewOpenAIWSClientCloseError(
 			coderws.StatusGoingAway,
 			"upstream websocket read timeout; please reconnect",

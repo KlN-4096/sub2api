@@ -195,6 +195,16 @@ func isOpenAIRequestScopedCapacityShed(upstreamMsg string, upstreamBody []byte) 
 		(!gjson.ValidBytes(upstreamBody) && isOpenAICapacityShedMessage(string(upstreamBody)))
 }
 
+// Keep the original capacity window for Ops, not the capped retry delay
+// used by the gateway or the downstream client. Never store raw headers.
+func openAICapacityRetryAfterMs(headers http.Header, body []byte, message string) int64 {
+	if !isOpenAIRequestScopedCapacityShed(message, body) {
+		return 0
+	}
+	delay, _ := parseUpstreamRetryAfterDelay(headers, body)
+	return delay.Milliseconds()
+}
+
 const openAIRequestScopedRetryMaxDelay = 8 * time.Second
 
 func openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter time.Duration) bool {

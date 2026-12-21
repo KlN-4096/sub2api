@@ -535,6 +535,32 @@ func TestOpsCaptureWriter_CapturesSplitDataOnlyTerminalMarkers(t *testing.T) {
 	}
 }
 
+func TestOpsErrorLoggerMiddleware_ResponsesQueueFailureIsLocal429(t *testing.T) {
+	setupOpsErrorLogTestQueue(t, 4)
+	gin.SetMode(gin.TestMode)
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	for _, code := range []string{gatewayConcurrencyLimitCode, gatewayQueueFullCode} {
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/responses", func(c *gin.Context) {
+			c.Writer.WriteHeaderNow()
+			(&OpenAIGatewayHandler{}).handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests,
+				"rate_limit_error", code, "Concurrency limit exceeded for user, please retry later", true, false)
+		})
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Contains(t, w.Body.String(), code)
+		require.Len(t, opsErrorLogQueue, 1)
+		entry := (<-opsErrorLogQueue).entry
+		require.Equal(t, http.StatusTooManyRequests, entry.StatusCode)
+		require.Equal(t, "rate_limit_error", entry.ErrorType)
+		require.True(t, entry.IsBusinessLimited)
+		require.Nil(t, entry.UpstreamStatusCode)
+		require.Empty(t, entry.UpstreamErrors)
+	}
+}
+
 func TestOpsErrorLoggerMiddleware_StreamFailureUsesTerminalErrorOverAttemptContext(t *testing.T) {
 	setupOpsErrorLogTestQueue(t, 2)
 	gin.SetMode(gin.TestMode)
@@ -1792,6 +1818,25 @@ func TestOpsErrorLoggerMiddleware_LargeTerminalFrameUsesEventFallback(t *testing
 	require.NotContains(t, job.entry.ErrorMessage, "must-not-persist")
 	require.NotContains(t, job.entry.ErrorBody, "must-not-persist")
 	require.Contains(t, job.entry.ErrorBody, `"payload_truncated":true`)
+}
+
+func TestOpsErrorLoggerMiddleware_TruncatedResponsesUsesParsedFailure(t *testing.T) {
+	setupOpsErrorLogTestQueue(t, 2)
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.Use(OpsErrorLoggerMiddleware(ops))
+	router.POST("/v1/responses", func(c *gin.Context) {
+		service.MarkOpsStreamFailure(c, "invalid_request_error", "invalid_request_error", "Request blocked.", 400)
+		_, _ = c.Writer.WriteString("event: response.failed\ndata: " + `{"type":"response.failed","response":{"padding":"` +
+			strings.Repeat("x", opsTerminalSSEFrameProbeLimit*2) + `","error":{"message":"Request blocked."}}}` + "\n\n")
+	})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+	require.Equal(t, int64(1), OpsErrorLogQueueLength())
+	entry := (<-opsErrorLogQueue).entry
+	require.Equal(t, 400, entry.StatusCode)
+	require.Equal(t, "Request blocked.", entry.ErrorMessage)
+	require.NotContains(t, entry.ErrorBody, "padding")
 }
 
 func TestOpsErrorLoggerMiddleware_DetectsTerminalDataAtEOFWithoutBlankLine(t *testing.T) {

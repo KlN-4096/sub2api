@@ -4561,6 +4561,14 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		if status <= 0 {
 			status = http.StatusServiceUnavailable
 		}
+		// Only the final explicit 503 carries a retry hint. Never commit an
+		// earlier attempt's header, replay a partially written stream, or
+		// forward a capacity window as a subscription rate limit.
+		if status == http.StatusServiceUnavailable && failoverErr.StatusCode == http.StatusServiceUnavailable &&
+			!streamStarted && !c.Writer.Written() && failoverErr.UpstreamRetryAfter > 0 {
+			seconds := 1 + int((failoverErr.UpstreamRetryAfter-1)/time.Second)
+			c.Header("Retry-After", strconv.Itoa(min(seconds, service.DownstreamRetryAfterMaxSeconds(h.cfg))))
+		}
 		h.handleStreamingAwareError(c, status, "server_error", failoverErr.ClientMessage, streamStarted)
 		return
 	}
@@ -4580,6 +4588,13 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 
 	// 先检查透传规则
 	if h.applyOpenAIFailoverPassthroughRule(c, statusCode, responseBody, streamStarted) {
+		return
+	}
+
+	if statusCode == http.StatusGatewayTimeout && failoverErr.SafeToFailoverAfterWrite &&
+		gjson.GetBytes(responseBody, "error.type").String() == "first_output_timeout" {
+		h.handleStreamingAwareErrorWithCode(c, statusCode, "upstream_error", "first_output_timeout",
+			"Upstream produced no output before the deadline", streamStarted, true)
 		return
 	}
 
@@ -4727,7 +4742,11 @@ func (h *OpenAIGatewayHandler) handleStreamingAwareErrorWithCode(
 		streamStarted = true
 	}
 	if streamStarted {
-		if countTowardsSLA {
+		if status == http.StatusTooManyRequests && (code == gatewayConcurrencyLimitCode || code == gatewayQueueFullCode) {
+			service.MarkOpsStreamErrorValue(c, service.OpsStreamError{
+				ErrType: errType, Code: code, Message: message, IntendedStatus: status, RequestScoped: true,
+			})
+		} else if countTowardsSLA {
 			service.MarkOpsStreamFailure(c, errType, code, message, status)
 		} else {
 			service.MarkOpsStreamError(c, errType, message, status)

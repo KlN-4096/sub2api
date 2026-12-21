@@ -619,6 +619,54 @@ func TestOpenAIGatewayService_OpenAIHTTPStripsInputNamespacesBeforeFirstForward(
 	}
 }
 
+func TestOpenAIGatewayService_RetryRejectedPassiveVideoToolOnly(t *testing.T) {
+	const tool = `{"type":"video_read","execution":"client"}`
+	const rejected = `{"error":{"message":"Unsupported tool type: video_read","type":"invalid_request_error"}}`
+	for _, account := range []*Account{newOpenAIOAuthNamespaceTestAccount(), newOpenAIRejectedFieldTestAccount()} {
+		body := []byte(`{"model":"gpt-6.3-astra","stream":false,"instructions":"test","tools":[` + tool + `,{"type":"web_search"}],"input":[{"role":"user","content":"video_read"}]}`)
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{
+			newOpenAIRejectedFieldTestResponse(400, rejected),
+			newOpenAIRejectedFieldTestResponse(200, `{"output":[],"usage":{"input_tokens":1,"output_tokens":1}}`),
+		}}
+		result, err := newOpenAIRejectedFieldTestService(upstream).Forward(
+			t.Context(), newOpenAIRejectedFieldTestContext(body), account, body)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.Len(t, upstream.bodies, 2)
+		require.Equal(t, "video_read", gjson.GetBytes(upstream.bodies[0], "tools.0.type").String())
+		require.JSONEq(t, `[{"type":"web_search"}]`, gjson.GetBytes(upstream.bodies[1], "tools").Raw)
+		require.Equal(t, gjson.GetBytes(upstream.bodies[0], "input").Raw, gjson.GetBytes(upstream.bodies[1], "input").Raw)
+	}
+	for _, input := range []string{
+		`"input":[{"type":"function_call_output","output":[{"type":"input_video_reference"}]}]`,
+		`"input":[{"type":"video_read_call_output"}]`,
+		`"input":[{"content":[{"type":"input_video_reference"}]}]`,
+		`"input":[{"content":[{"type":"input_video"}]}]`,
+		`"input":[{"type":"input_video_reference"}]`,
+		`"input":[],"tool_choice":{"type":"video_read"}`,
+		`"input":[],"previous_response_id":"resp_video"`,
+		`"input":[],"conversation":"conv_video"`,
+	} {
+		_, _, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(400, []byte(`{"tools":[`+tool+`],`+input+`}`), []byte(rejected))
+		require.NoError(t, err)
+		require.False(t, changed, input)
+	}
+}
+
+func TestOpenAICombinedAudioRejectionPreservesHistoryAndHint(t *testing.T) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	writeOpenAIUpstreamClientError(c, 400, []byte(`{"error":{"type":"invalid_request_error","param":"input"}}`), "The combined audio input is too large.")
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Equal(t, "input", gjson.GetBytes(rec.Body.Bytes(), "error.param").String())
+	require.Equal(t, "audio_input_too_large", gjson.GetBytes(rec.Body.Bytes(), "error.code").String())
+	require.Contains(t, gjson.GetBytes(rec.Body.Bytes(), "error.message").String(), "shorter")
+	ws := buildOpenAIWSHTTPBridgeErrorEvent(http.StatusBadRequest, "The combined audio input is too large")
+	require.Equal(t, "audio_input_too_large", gjson.GetBytes(ws, "error.code").String())
+	require.Equal(t, gjson.GetBytes(rec.Body.Bytes(), "error.message").String(), gjson.GetBytes(ws, "error.message").String())
+}
+
 func TestOpenAIGatewayService_RetriesExplicitMaxOutputTokensRejection(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.5","stream":false,"max_output_tokens":4096,"input":[{"type":"message","role":"user","content":{"max_output_tokens":"keep"}}]}`)
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{

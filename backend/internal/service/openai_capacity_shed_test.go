@@ -201,6 +201,55 @@ func TestOpenAICapacityShedHonorsRetryAfter(t *testing.T) {
 	}
 }
 
+func TestOpenAINativeLargeFailureKeepsParsedDiagnosis(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		stream := `data: {"type":"response.failed","response":{"padding":"` + strings.Repeat("x", 32<<10) +
+			`","error":{"code":"invalid_request_error","type":"invalid_request_error","message":"Request blocked."}}}` + "\n\n"
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}
+		svc := newKeepaliveForwardService(120)
+		c, _ := newKeepaliveForwardContext()
+		account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+		var err error
+		if passthrough {
+			_, err = svc.handleStreamingResponsePassthrough(t.Context(), resp, c, account, time.Now(), "model", "model")
+		} else {
+			_, err = svc.handleStreamingResponse(t.Context(), resp, c, account, time.Now(), "model", "model")
+		}
+		require.Error(t, err)
+		marker, ok := GetOpsStreamError(c)
+		require.True(t, ok)
+		require.Equal(t, http.StatusBadRequest, marker.IntendedStatus)
+		require.Equal(t, "invalid_request_error", marker.Code)
+		require.Equal(t, "Request blocked.", marker.Message)
+	}
+}
+
+func TestOpenAIStreamCapacityShedDoesNotReplayToolOrMeteredWork(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, step := range []string{
+			`{"type":"response.output_item.added","item":{"type":"function_call","arguments":""}}`,
+			`{"type":"response.web_search_call.searching"}`,
+			`{"type":"response.in_progress","response":{"usage":{"input_tokens":500,"output_tokens":0}}}`,
+		} {
+			stream := "data: " + step + "\n\ndata: " + `{"type":"response.failed","response":{"status":"failed","error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded."}}}` + "\n\n"
+			resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}
+			svc := newKeepaliveForwardService(120)
+			c, rec := newKeepaliveForwardContext()
+			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+			var err error
+			if passthrough {
+				_, err = svc.handleStreamingResponsePassthrough(t.Context(), resp, c, account, time.Now(), "model", "model")
+			} else {
+				_, err = svc.handleStreamingResponse(t.Context(), resp, c, account, time.Now(), "model", "model")
+			}
+			require.Error(t, err)
+			var failover *UpstreamFailoverError
+			require.NotErrorAs(t, err, &failover, "passthrough=%v step=%s", passthrough, step)
+			require.Equal(t, 1, strings.Count(rec.Body.String(), `"type":"response.failed"`))
+		}
+	}
+}
+
 func TestOpenAIStreamCapacityShedLongRetryAfterSkipsSameAccountReplay(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, passthrough := range []bool{false, true} {
@@ -249,6 +298,12 @@ func TestOpenAIStreamCapacityShedLongRetryAfterSkipsSameAccountReplay(t *testing
 				require.True(t, failoverErr.RequestScopedTransient)
 				require.Equal(t, tc.wantSameAccount, failoverErr.RetryableOnSameAccount)
 				require.Equal(t, tc.wantHint, failoverErr.UpstreamRetryAfter)
+				raw, ok := c.Get(OpsUpstreamErrorsKey)
+				require.True(t, ok)
+				attempts, ok := raw.([]*OpsUpstreamErrorEvent)
+				require.True(t, ok)
+				require.Len(t, attempts, 1)
+				require.Equal(t, tc.wantHint.Milliseconds(), attempts[0].UpstreamRetryAfterMs)
 			})
 		}
 	}
