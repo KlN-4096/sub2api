@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -10,6 +11,27 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOpenAIFirstOutputTimeoutReportsGatewayTimeout(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		(&OpenAIGatewayHandler{}).handleFailoverExhausted(c, &service.UpstreamFailoverError{
+			StatusCode: http.StatusGatewayTimeout, SafeToFailoverAfterWrite: true,
+			ResponseBody: []byte(`{"error":{"type":"first_output_timeout","message":"Upstream produced no output before the deadline"}}`),
+		}, started)
+		if started {
+			require.Equal(t, 200, rec.Code)
+			failure, ok := parseOpsSSEFailure(rec.Body.Bytes())
+			require.True(t, ok)
+			require.Equal(t, 504, inferStreamFailureStatus(c, failure))
+		} else {
+			require.Equal(t, 504, rec.Code)
+		}
+		require.Contains(t, rec.Body.String(), "first_output_timeout")
+	}
+}
 
 func TestOpenAIForwardMayFailoverOnlyAfterNonSemanticWrite(t *testing.T) {
 	gin.SetMode(gin.TestMode)

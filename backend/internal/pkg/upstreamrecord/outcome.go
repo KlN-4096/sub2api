@@ -79,7 +79,24 @@ func HTTPBodyCapture(resp *http.Response) *Capture {
 	if body, ok := resp.Body.(*observedBody); ok && body.c.Rolling() {
 		return body.c
 	}
+	if resp.Request != nil {
+		capture, _ := resp.Request.Context().Value(responseCaptureKey{}).(*Capture)
+		return capture
+	}
 	return nil
+}
+
+// Closing a completed SSE stream can wake a concurrent Read with a transport
+// error. Only ignore that read after the parser explicitly chose to close;
+// earlier failures, unsuccessful terminals and Close errors still count.
+func (c *Capture) ClosingAfterTerminal(kind string) {
+	if c == nil {
+		return
+	}
+	c.ObserveTerminal(kind)
+	if kind == "response.completed" || kind == "response.done" {
+		c.completedClose.Store(true)
+	}
 }
 
 func (c *Capture) ObserveTerminal(kind string) {

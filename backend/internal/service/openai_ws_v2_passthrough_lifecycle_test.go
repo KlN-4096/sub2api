@@ -844,6 +844,76 @@ func TestPassthroughLifecycle_TerminalSwitchesToInterTurnIdleTimeout(t *testing.
 	}
 }
 
+func TestPassthroughCompactionSilentTurnBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		upstream := newStagedPassthroughConn()
+		conn := &openAIWSPassthroughFirstOutputFrameConn{
+			inner: upstream,
+			resolveDeadline: func([]byte) openAIWSPassthroughFirstOutputDeadline {
+				return openAIWSPassthroughFirstOutputDeadline{timeout: 120 * time.Second}
+			},
+			activeReadTimeout: 15 * time.Minute,
+			deadlineChanged:   make(chan struct{}, 1),
+		}
+		const compact = `{"type":"response.create","previous_response_id":"resp_previous","input":[{"type":"compaction_trigger"}]}`
+		const ordinary = `{"type":"response.create","input":[{"type":"message","content":"compaction_trigger"}]}`
+		for _, tc := range []struct {
+			create string
+			want   time.Duration
+		}{{compact, 300 * time.Second}, {ordinary, 120 * time.Second}} {
+			start := time.Now()
+			require.NoError(t, conn.WriteFrame(t.Context(), coderws.MessageText, []byte(tc.create)))
+			time.Sleep(30 * time.Second)
+			upstream.Send(`{"type":"response.in_progress"}`)
+			_, _, err := conn.ReadFrame(t.Context())
+			require.NoError(t, err)
+			_, _, err = conn.ReadFrame(t.Context())
+			require.ErrorIs(t, err, errOpenAIWSPassthroughFirstOutputTimeout)
+			require.Equal(t, tc.want, time.Since(start))
+		}
+		conn.activeReadTimeout = 150 * time.Second
+		require.NoError(t, conn.WriteFrame(t.Context(), coderws.MessageText, []byte(compact)))
+		require.Equal(t, conn.activeReadTimeout, conn.deadlineState().deadline.timeout)
+	})
+}
+
+func TestPassthroughLifecycle_SilentCompactionPreservesParent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := newStagedPassthroughConn()
+	cfg := passthroughLifecycleConfig()
+	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 6
+	svc := newPassthroughLifecycleService(cfg, upstream)
+	server, _ := startPassthroughLifecycleServer(t, t.Context(), svc, passthroughLifecycleAccount())
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = client.CloseNow() }()
+	requirePassthroughUpstreamWrite(t, upstream, 3*time.Second)
+	relay := func(event string) {
+		t.Helper()
+		upstream.Send(event)
+		frame, err := readPassthroughLifecycleFrame(t, client, 3*time.Second)
+		require.NoError(t, err)
+		require.JSONEq(t, event, string(frame))
+	}
+	relay(`{"type":"response.completed","response":{"id":"resp_seed"}}`)
+	next := func(parent, input string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"type":"response.create","model":"gpt-5.1","previous_response_id":%q,"input":%s}`, parent, input)
+		require.NoError(t, client.Write(t.Context(), coderws.MessageText, []byte(body)))
+		frame := requirePassthroughUpstreamWrite(t, upstream, 3*time.Second)
+		require.Equal(t, parent, gjson.GetBytes(frame, "previous_response_id").String())
+		require.JSONEq(t, input, gjson.GetBytes(frame, "input").Raw)
+	}
+	next("resp_seed", `[{"type":"compaction_trigger"}]`)
+	relay(`{"type":"response.created","response":{"id":"resp_compact"}}`)
+	relay(`{"type":"response.in_progress"}`)
+	time.Sleep(1300 * time.Millisecond)
+	relay(`{"type":"response.completed","response":{"id":"resp_compact"}}`)
+	next("resp_compact", `[{"role":"user","content":"next"}]`)
+	relay(`{"type":"response.completed","response":{"id":"resp_next"}}`)
+	require.Empty(t, upstream.writes)
+}
+
 func TestPassthroughCompactionDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		upstream := newStagedPassthroughConn()
@@ -957,7 +1027,12 @@ func TestPassthroughLifecycle_ResponseCreatedTimeoutClosesWithoutFailover(t *tes
 	defer cancelControl(context.Canceled)
 	upstream := newStagedPassthroughConn()
 	upstream.Send(`{"type":"response.created","response":{"id":"resp_preamble","model":"gpt-5.1"}}`)
-	server, serverErr := startPassthroughLifecycleServer(t, controlCtx, newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream), passthroughLifecycleAccount())
+	var opsContext *gin.Context
+	server, serverErr := startPassthroughLifecycleServerWithHooks(t, controlCtx, newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream), passthroughLifecycleAccount(), func(c *gin.Context) *OpenAIWSIngressHooks {
+		opsContext = c
+		BeginOpsStreamTurn(c, 1)
+		return nil
+	})
 	defer server.Close()
 	clientConn := dialPassthroughLifecycleClient(t, server)
 	defer func() { _ = clientConn.CloseNow() }()
@@ -978,6 +1053,11 @@ func TestPassthroughLifecycle_ResponseCreatedTimeoutClosesWithoutFailover(t *tes
 		require.ErrorAs(t, err, &closeErr)
 		require.Equal(t, coderws.StatusGoingAway, closeErr.StatusCode())
 		require.Equal(t, "upstream produced no semantic output; please reconnect", closeErr.Reason())
+		failure, ok := GetOpsStreamError(opsContext)
+		require.True(t, ok, "an upgraded 101 connection is not a recovered turn")
+		require.Equal(t, http.StatusGatewayTimeout, failure.IntendedStatus)
+		require.Equal(t, "first_output_timeout", failure.Code)
+		require.True(t, failure.CountTowardsSLA)
 	case <-time.After(2500 * time.Millisecond):
 		t.Fatal("response.created timeout did not close the passthrough connection")
 	}

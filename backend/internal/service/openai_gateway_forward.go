@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/upstreamrecord"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -1171,7 +1172,7 @@ func (s *OpenAIGatewayService) Forward(
 	}
 	firstOutputTimeout := time.Duration(0)
 	if reqStream && account.Platform == PlatformOpenAI {
-		firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffortValue)
+		firstOutputTimeout = s.openAIHTTPFirstOutputTimeout(c, reasoningEffortValue)
 	}
 	var poolFirstOutputBudget *gatewayPoolFirstOutputBudget
 	if firstOutputTimeout > 0 && !isCompactRequest && s.codexCookies.gatewayPoolTakeover(account) {
@@ -1226,6 +1227,7 @@ func (s *OpenAIGatewayService) Forward(
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if headerGuard != nil && headerGuard.stopHeaderWait() {
 			if resp != nil && resp.Body != nil {
+				upstreamrecord.HTTPBodyCapture(resp).MarkFailure("first_output_timeout")
 				_ = resp.Body.Close()
 			}
 			headerGuard.close()
@@ -1352,16 +1354,17 @@ func (s *OpenAIGatewayService) Forward(
 					upstreamDetail = truncateString(string(respBody), maxBytes)
 				}
 				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-					ProxyID:            opsUpstreamProxyID(account),
-					ProxyName:          opsUpstreamProxyName(account),
-					Platform:           account.Platform,
-					AccountID:          account.ID,
-					AccountName:        account.Name,
-					UpstreamStatusCode: resp.StatusCode,
-					UpstreamRequestID:  resp.Header.Get("x-request-id"),
-					Kind:               "failover",
-					Message:            upstreamMsg,
-					Detail:             upstreamDetail,
+					ProxyID:              opsUpstreamProxyID(account),
+					ProxyName:            opsUpstreamProxyName(account),
+					Platform:             account.Platform,
+					AccountID:            account.ID,
+					AccountName:          account.Name,
+					UpstreamStatusCode:   resp.StatusCode,
+					UpstreamRequestID:    resp.Header.Get("x-request-id"),
+					UpstreamRetryAfterMs: openAICapacityRetryAfterMs(resp.Header, respBody, upstreamMsg),
+					Kind:                 "failover",
+					Message:              upstreamMsg,
+					Detail:               upstreamDetail,
 				})
 
 				shouldDisable := s.handleFailoverSideEffects(ctx, resp, account, respBody, upstreamModel)
@@ -1438,15 +1441,16 @@ func (s *OpenAIGatewayService) Forward(
 					compactResp, compactBody := openAICompactFallbackErrorResponse(resp, signal)
 					if s.shouldFailoverOpenAIUpstreamResponse(account, compactResp.StatusCode, signal.message, compactBody) {
 						appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-							ProxyID:            opsUpstreamProxyID(account),
-							ProxyName:          opsUpstreamProxyName(account),
-							Platform:           account.Platform,
-							AccountID:          account.ID,
-							AccountName:        account.Name,
-							UpstreamStatusCode: compactResp.StatusCode,
-							UpstreamRequestID:  compactResp.Header.Get("x-request-id"),
-							Kind:               "failover",
-							Message:            signal.message,
+							ProxyID:              opsUpstreamProxyID(account),
+							ProxyName:            opsUpstreamProxyName(account),
+							Platform:             account.Platform,
+							AccountID:            account.ID,
+							AccountName:          account.Name,
+							UpstreamStatusCode:   compactResp.StatusCode,
+							UpstreamRequestID:    compactResp.Header.Get("x-request-id"),
+							UpstreamRetryAfterMs: openAICapacityRetryAfterMs(compactResp.Header, compactBody, signal.message),
+							Kind:                 "failover",
+							Message:              signal.message,
 						})
 						shouldDisable := s.handleFailoverSideEffects(ctx, compactResp, account, compactBody, upstreamModel)
 						return nil, s.newOpenAIAccountFailoverError(

@@ -10,18 +10,24 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
 const (
-	DefaultMaxBytes  int64 = 2 << 30
-	chunkBytes             = 64 << 10
-	queueEntries           = 128
-	maxCaptures            = 256
-	maxMetadataBytes       = 256 << 10
-	flushInterval          = 100 * time.Millisecond
+	DefaultMaxBytes int64 = 2 << 30
+	chunkBytes            = 64 << 10
+	// Short bursts can contain multiple full-history WS creates. Limit the
+	// shared copy budget separately from the count of small transport events.
+	queueEntries      = 2048
+	queueBytes        = 64 << 20
+	replyReserveBytes = 4 << 20
+	minEventCharge    = queueBytes / queueEntries
+	maxCaptures       = 256
+	maxMetadataBytes  = 256 << 10
+	flushInterval     = 100 * time.Millisecond
 )
 
 type Options struct {
@@ -58,15 +64,22 @@ type queuedEvent struct {
 	event   Event
 }
 
+// Charge small events a minimum slot as well. One counter reserves both
+// bytes and channel slots, even with multiple concurrent producers.
+func queueCharge(details, payload []byte) int64 {
+	return int64(max(minEventCharge, len(details)+len(payload)))
+}
+
 type Recorder struct {
-	opts  Options
-	once  sync.Once
-	mu    sync.Mutex
-	live  map[*Capture]struct{}
-	queue chan queuedEvent
-	wake  chan struct{}
-	done  chan struct{}
-	stop  bool
+	opts        Options
+	once        sync.Once
+	mu          sync.Mutex
+	live        map[*Capture]struct{}
+	queue       chan queuedEvent
+	queuedBytes atomic.Int64
+	wake        chan struct{}
+	done        chan struct{}
+	stop        bool
 	// fault is a fixed category only. Transport errors/URLs must not enter logs.
 	fault           string
 	failed          atomic.Bool
@@ -136,16 +149,18 @@ type Capture struct {
 	start     json.RawMessage
 	startedAt time.Time
 
-	mu        sync.Mutex
-	sequence  uint64
-	pending   int
-	lost      int64
-	observed  map[string]int64
-	ended     bool
-	finishing bool
-	holds     int
-	reason    string
-	outcome   outcome
+	mu             sync.Mutex
+	sequence       uint64
+	pending        int
+	lost           int64
+	inputGap       bool
+	observed       map[string]int64
+	ended          bool
+	finishing      bool
+	holds          int
+	reason         string
+	outcome        outcome
+	completedClose atomic.Bool
 	// The writer owns both fields, outside of mu.
 	written     bool
 	pendingFile *pendingCapture
@@ -171,8 +186,8 @@ func (c *Capture) Note(kind string, metadata any) {
 }
 
 // Data copies only bounded chunks and never retains the caller's mutable buffer.
-// Once this capture loses an event it retains no further payload; its final
-// summary still states the loss and the total bytes observed.
+// An input gap stops further input copies but leaves room for the reply.
+// The final summary still states the loss and the total bytes observed.
 func (c *Capture) Data(stream string, payload []byte) {
 	c.data(stream, payload, nil)
 }
@@ -235,28 +250,38 @@ func (c *Capture) MarkIncomplete(reason string) {
 
 func (c *Capture) enqueue(kind string, details json.RawMessage, payload []byte) bool {
 	c.mu.Lock()
-	if c.ended || c.lost > 0 || c.recorder.failed.Load() {
+	r := c.recorder
+	reply := kind == "ws_receive" || kind == "ws_read_end" || strings.HasPrefix(kind, "response_")
+	if c.ended || (c.lost > 0 && (!c.inputGap || !reply)) || r.failed.Load() {
 		c.mu.Unlock()
 		return false
 	}
 	c.sequence++
-	e := Event{
-		Schema: 1, CaptureID: c.id, AccountID: c.accountID,
-		Sequence: c.sequence, At: time.Now().UTC(), Kind: kind, Details: details,
-		Data: append([]byte(nil), payload...),
+	size := queueCharge(details, payload)
+	maxBytes := int64(queueBytes)
+	if !reply {
+		maxBytes -= replyReserveBytes
 	}
-	c.pending++
-	select {
-	case c.recorder.queue <- queuedEvent{capture: c, event: e}:
-		c.mu.Unlock()
-		return true
-	default:
-		c.pending--
-		c.lost++
-		c.mu.Unlock()
-		slog.Warn("openai_recording_gap", "account_id", c.accountID, "capture_id", c.id, "reason", "queue_full")
-		return false
+	if r.queuedBytes.Add(size) <= maxBytes {
+		e := Event{
+			Schema: 1, CaptureID: c.id, AccountID: c.accountID,
+			Sequence: c.sequence, At: time.Now().UTC(), Kind: kind, Details: details,
+			Data: append([]byte(nil), payload...),
+		}
+		select {
+		case r.queue <- queuedEvent{capture: c, event: e}:
+			c.pending++
+			c.mu.Unlock()
+			return true
+		default:
+		}
 	}
+	r.queuedBytes.Add(-size)
+	c.lost++
+	c.inputGap = !reply && c.Rolling()
+	c.mu.Unlock()
+	slog.Warn("openai_recording_gap", "account_id", c.accountID, "capture_id", c.id, "reason", "queue_full")
+	return false
 }
 
 func (c *Capture) Finish(reason string) {
@@ -408,6 +433,7 @@ func (r *Recorder) run() {
 		case item := <-r.queue:
 			start(item.capture)
 			write(item.capture, item.event, nil)
+			r.queuedBytes.Add(-queueCharge(item.event.Details, item.event.Data))
 			item.capture.mu.Lock()
 			item.capture.pending--
 			item.capture.mu.Unlock()

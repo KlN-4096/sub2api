@@ -20,6 +20,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/upstreamrecord"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -1109,6 +1110,7 @@ func (s *OpenAIGatewayService) handleFailoverErrorResponsePassthrough(
 		AccountName:          account.Name,
 		UpstreamStatusCode:   resp.StatusCode,
 		UpstreamRequestID:    resp.Header.Get("x-request-id"),
+		UpstreamRetryAfterMs: openAICapacityRetryAfterMs(resp.Header, body, upstreamMsg),
 		Passthrough:          true,
 		Kind:                 "failover",
 		Message:              upstreamMsg,
@@ -1358,6 +1360,39 @@ func openAIStreamEventIsMetadata(eventType string) bool {
 	default:
 		return false
 	}
+}
+
+// Tool starts can be buffered without any client-visible content. They are
+// still evidence of work, not a safe preamble to replay on a capacity error.
+func openAIStreamToolStarted(eventType string, payload []byte) bool {
+	switch eventType {
+	case "response.output_item.added", "response.output_item.done":
+		switch gjson.GetBytes(payload, "item.type").String() {
+		case "function_call", "custom_tool_call", "web_search_call", "file_search_call",
+			"code_interpreter_call", "image_generation_call", "mcp_call", "computer_call":
+			return true
+		}
+	case "response.web_search_call.searching", "response.file_search_call.searching",
+		"response.code_interpreter_call.interpreting", "response.image_generation_call.generating",
+		"response.mcp_call.in_progress":
+		return true
+	}
+	return false
+}
+
+// Preserve a structured diagnosis before the bounded Ops writer sees only
+// a truncated prefix. Never save the large response object or mark a hidden
+// retry/bare error as the client's terminal outcome.
+func markLargeOpenAIStreamFailure(c *gin.Context, eventType string, data []byte, message string) {
+	if eventType != "response.failed" || len(data) < OpsErrorLogQueueBodyMaxBytes {
+		return
+	}
+	errType := strings.TrimSpace(gjson.GetBytes(data, "response.error.type").String())
+	if errType == "" {
+		errType = "upstream_error"
+	}
+	MarkOpsStreamFailure(c, truncateString(errType, 64), truncateString(openAIStreamFailedEventErrorCode(data), 128),
+		truncateString(sanitizeUpstreamErrorMessage(message), 1024), openAIStreamFailedEventSemanticStatus(data, message))
 }
 
 func openAIStreamAddedEventStartsClientOutput(payload []byte, eventType string) bool {
@@ -2155,6 +2190,7 @@ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamError(
 	kind string,
 	payload []byte,
 	message string,
+	responseHeaders ...http.Header,
 ) string {
 	message = sanitizeUpstreamErrorMessage(strings.TrimSpace(message))
 	if message == "" {
@@ -2171,16 +2207,21 @@ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamError(
 	}
 	if c != nil {
 		setOpsUpstreamError(c, statusCode, message, detail)
+		var headers http.Header
+		if len(responseHeaders) != 0 {
+			headers = responseHeaders[0]
+		}
 		event := OpsUpstreamErrorEvent{
-			ProxyID:            opsUpstreamProxyID(account),
-			ProxyName:          opsUpstreamProxyName(account),
-			Platform:           PlatformOpenAI,
-			UpstreamStatusCode: statusCode,
-			UpstreamRequestID:  strings.TrimSpace(upstreamRequestID),
-			Passthrough:        passthrough,
-			Kind:               kind,
-			Message:            message,
-			Detail:             detail,
+			ProxyID:              opsUpstreamProxyID(account),
+			ProxyName:            opsUpstreamProxyName(account),
+			Platform:             PlatformOpenAI,
+			UpstreamStatusCode:   statusCode,
+			UpstreamRequestID:    strings.TrimSpace(upstreamRequestID),
+			UpstreamRetryAfterMs: openAICapacityRetryAfterMs(headers, payload, message),
+			Passthrough:          passthrough,
+			Kind:                 kind,
+			Message:              message,
+			Detail:               detail,
 		}
 		if account != nil {
 			event.Platform = account.Platform
@@ -2225,7 +2266,7 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
 	statusCode, shouldDisable := s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payload, message, headers, canonicalModel)
 	// 流内 failed 事件承载于 HTTP 200；使用事件的语义状态更新账号健康，
 	// 再由 failover 引擎按 StatusCode/RetryableOnSameAccount 决定恢复策略。
-	message = s.recordOpenAIStreamUpstreamError(c, account, passthrough, upstreamRequestID, "failover", payload, message)
+	message = s.recordOpenAIStreamUpstreamError(c, account, passthrough, upstreamRequestID, "failover", payload, message, headers)
 	errType := "upstream_error"
 	if statusCode == http.StatusTooManyRequests {
 		errType = "rate_limit_error"
@@ -2361,6 +2402,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	sawResponseFailed := false
 	terminalEventType := ""
 	semanticOutputSeen := false
+	toolStarted := false
 	capacityFailoverSuppressedLogged := false
 	failedMessage := ""
 	clientOutputStarted := false
@@ -2534,6 +2576,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				}
 			}
 			eventType := effectiveOpenAISSEEventType(dataBytes, rawEventType)
+			toolStarted = toolStarted || openAIStreamToolStarted(eventType, dataBytes)
 			createdAtTracker.Observe(dataBytes, eventType)
 			if codexFailureTerminal && sawBareError && !sawResponseFailed && eventType != "response.failed" {
 				suppressCurrentEvent = true
@@ -2578,6 +2621,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					})
 				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
+				if account != nil && account.Platform == PlatformOpenAI && (toolStarted || openAIUsageHasTokens(usage)) && isOpenAIUpstreamCapacityShedEvent(dataBytes) {
+					outputStarted = true
+				}
 				if !outputStarted && !cyberHit {
 					if compactErr := newOpenAICompactFallbackSignal(c, dataBytes, failedMessage); compactErr != nil {
 						return resultWithUsage(), compactErr
@@ -2632,6 +2678,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 						return resultWithUsage(), fmt.Errorf("upstream response failed: passthrough rule matched message=%s", errMsg)
 					}
 				}
+				markLargeOpenAIStreamFailure(c, eventType, dataBytes, failedMessage)
 				forceFlushFailedEvent = true
 				sawFailedEvent = true
 				failedRequestScoped = isOpenAIStreamDeterministicClientError(dataBytes, failedMessage)
@@ -2670,6 +2717,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if (eventType == "response.completed" || eventType == "response.done") &&
 				!sawFailedEvent && !semanticOutputSeen && !clientOutputStarted &&
 				openAIResponsesCompletedEventIsEmpty(dataBytes, usage) {
+				upstreamrecord.HTTPBodyCapture(resp).MarkFailure("empty_completed")
 				return resultWithUsage(), newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID)
 			}
 			firstAnswer.observe(trimmedData, eventType, startTime)
@@ -2720,6 +2768,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		// Codex bare error 序列（error 后可能跟 response.failed 或翻盘的 completed）
 		// 必须继续读取，不适用提前结束。
 		if (sawDone || sawTerminalEvent) && line == "" && (!codexFailureTerminal || !sawBareError) {
+			upstreamrecord.HTTPBodyCapture(resp).ClosingAfterTerminal(terminalEventType)
 			break
 		}
 	}

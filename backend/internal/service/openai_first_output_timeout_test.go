@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -191,6 +192,62 @@ func TestOpenAIFirstOutputTimeoutForReasoningEffort(t *testing.T) {
 	require.Equal(t, 300*time.Second, svc.openAIFirstOutputTimeout("high"))
 	require.Equal(t, 300*time.Second, svc.openAIFirstOutputTimeout("xhigh"))
 	require.Equal(t, 300*time.Second, svc.openAIFirstOutputTimeout("max"))
+}
+
+func TestOpenAINativeFirstOutputWorkBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		compact bool
+		event   string
+		want    time.Duration
+	}{
+		{"silent-compaction", true, `{"type":"response.in_progress"}`, 300 * time.Second},
+		{"reasoning-start", false, `{"type":"response.output_item.added","item":{"type":"reasoning","summary":[]}}`, 300 * time.Second},
+		{"tool-start", false, `{"type":"response.output_item.added","item":{"type":"function_call","arguments":""}}`, 300 * time.Second},
+		{"metered", false, `{"type":"response.in_progress","response":{"usage":{"input_tokens":500}}}`, 120 * time.Second},
+		{"no-work", false, `{"type":"response.in_progress"}`, 120 * time.Second},
+		{"empty-message", false, `{"type":"response.output_item.added","item":{"type":"message"}}`, 120 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				svc := newKeepaliveForwardService(120)
+				svc.cfg.Gateway.StreamDataIntervalTimeout = 180
+				c, rec := newKeepaliveForwardContext()
+				if tc.compact {
+					MarkOpenAINativeCompactionV2(c)
+				}
+				reader, writer := io.Pipe()
+				defer func() { require.NoError(t, writer.Close()) }()
+				done := make(chan struct{})
+				defer close(done)
+				go func() {
+					_, _ = io.WriteString(writer, "data: "+tc.event+"\n\n")
+					if tc.compact {
+						return
+					}
+					for range 4 {
+						select {
+						case <-done:
+							return
+						case <-time.After(55 * time.Second):
+						}
+						if _, err := io.WriteString(writer, "data: {\"type\":\"response.in_progress\"}\n\n"); err != nil {
+							return
+						}
+					}
+				}()
+				start := time.Now()
+				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: reader}
+				_, err := svc.handleStreamingResponse(t.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, start, "model", "model")
+				var failover *UpstreamFailoverError
+				require.ErrorAs(t, err, &failover)
+				require.Equal(t, http.StatusGatewayTimeout, failover.StatusCode)
+				require.Equal(t, tc.want, time.Since(start))
+				require.Empty(t, rec.Body.String())
+				require.Equal(t, tc.name != "tool-start" && tc.name != "metered", failover.ShouldRetryNextAccount())
+			})
+		})
+	}
 }
 
 func TestOpenAIFirstOutputStageDefaultLimitIsIndependentFromScannerLimit(t *testing.T) {

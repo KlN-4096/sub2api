@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -132,6 +134,16 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
 	code := strings.ToLower(strings.TrimSpace(extractUpstreamErrorCode(responseBody)))
 	message := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(responseBody)))
 	param := strings.ToLower(strings.TrimSpace(gjson.GetBytes(responseBody, "error.param").String()))
+	if strings.TrimSuffix(message, ".") == "unsupported tool type: video_read" &&
+		(code == "" || code == "invalid_request_error" || code == "unsupported_tool_type" || code == "unsupported_value") {
+		retryBody, err := openaivideo.WithoutPassiveTool(body)
+		if err != nil {
+			return nil, "", false, fmt.Errorf("remove rejected passive video tool: %w", err)
+		}
+		if !bytes.Equal(retryBody, body) {
+			return retryBody, "passive video_read declaration rejected", true, nil
+		}
+	}
 	if code == "invalid_function_parameters" &&
 		openAIResponsesToolParametersParamPattern.MatchString(param) &&
 		openAIResponsesMissingSchemaTypePattern.MatchString(message) {
