@@ -20,10 +20,16 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+const (
+	openAIWSRetireReason  = "upstream websocket lifetime ending; reconnect before the next turn"
+	openAIWSRestartReason = "upstream websocket restarted; please reconnect"
+)
+
 type openAIWSClientFrameConn struct {
 	conn                 *coderws.Conn
 	controlCtx           context.Context
 	interTurnIdleTimeout time.Duration
+	retireAt             time.Time
 	interTurnStarted     chan struct{}
 	waitingForNextTurn   atomic.Bool
 	readClient           func(context.Context, time.Duration) (coderws.MessageType, []byte, error)
@@ -616,6 +622,7 @@ func (c *openAIWSClientFrameConn) ReadFrame(ctx context.Context) (coderws.Messag
 		c.interTurnIdleTimeout,
 		coderws.StatusNormalClosure,
 		"websocket idle timeout",
+		c.retireAt,
 		c.interTurnStarted,
 		func() bool { return c.waitingForNextTurn.Load() },
 		read,
@@ -896,6 +903,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 
 	agentTaskRecoveryTried := false
 	var upstreamConn openAIWSClientConn
+	var dialStartedAt time.Time
 	statusCode := 0
 	var handshakeHeaders http.Header
 	for {
@@ -909,6 +917,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			return fmt.Errorf("attach ws route cookies: %w", err)
 		}
 		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
+		dialStartedAt = time.Now()
 		upstreamConn, statusCode, handshakeHeaders, err = s.dialRecordedOpenAIWS(dialCtx, account, wsURL, headers, proxyURL, dialer)
 		cancelDial()
 		// 握手成败都收 Set-Cookie（与连接池、doOpenAIUpstream 同口径：Cloudflare 在 4xx/5xx 上同样下发）。
@@ -1027,6 +1036,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if hooks != nil {
 		clientFrameConn.readClient = hooks.ClientReadMessage
 	}
+	if account.IsOpenAIOAuthLike() {
+		clientFrameConn.retireAt = dialStartedAt.Add(openAICodexWSRetireAge)
+	}
 	policyClientConn := &openAIWSPolicyEnforcingFrameConn{
 		inner: clientFrameConn,
 		// 注意线程安全：filter 仅在 runClientToUpstream 这一条
@@ -1059,6 +1071,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						turnLifecycle.cancelResponseCreate()
 					}
 				}()
+				// A pipelined create can win the read race with the idle timer.
+				// Its parent belongs to this socket; never silently drop or replay it.
+				if !clientFrameConn.retireAt.IsZero() && !time.Now().Before(clientFrameConn.retireAt) {
+					return nil, nil, NewOpenAIWSClientCloseError(coderws.StatusNormalClosure, openAIWSRetireReason, nil)
+				}
 			}
 			responsesLite := isResponseCreate && isOpenAIResponsesLiteWebSocketPayload(payload)
 			if isResponseCreate {
@@ -1284,6 +1301,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	}
 
 	failureAccountSideEffectsApplied := false
+	var upstreamRestart, restartDuringTurn bool
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
 		Ctx:                ctx,
 		ClientConn:         policyClientConn,
@@ -1395,6 +1413,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if !ok {
 					return
 				}
+				if exit.Stage == "read_upstream" && status == coderws.StatusServiceRestart {
+					upstreamRestart = true
+					restartDuringTurn = activeTiming.Load() != nil
+					if restartDuringTurn {
+						MarkOpsStreamFailure(c, "upstream_error", "upstream_ws_restart", openAIWSRestartReason, http.StatusServiceUnavailable)
+					}
+				}
 				// Match the handler close path and stay within the WebSocket control
 				// frame limit; an oversized reason makes coder/websocket skip the
 				// close frame, leaving the client with EOF instead of the status code.
@@ -1465,7 +1490,17 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			},
 		},
 	})
-	if cause := context.Cause(ctx); cause != nil {
+	if upstreamRestart && !restartDuringTurn {
+		// A completed turn is already settled. No phantom failed next turn.
+		return nil
+	}
+	if relayExit != nil && relayExit.Stage == "read_client" {
+		var closeErr *OpenAIWSClientCloseError
+		if errors.As(relayExit.Err, &closeErr) && closeErr.StatusCode() == coderws.StatusNormalClosure && activeTiming.Load() == nil {
+			return closeErr
+		}
+	}
+	if cause := context.Cause(ctx); cause != nil && !upstreamRestart {
 		if isOpenAIWSSessionPreempted(ctx) {
 			return errOpenAIWSSessionPreempted
 		}
@@ -1544,18 +1579,17 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	)
 
 	relayErr := relayExit.Err
+	if upstreamRestart {
+		relayErr = NewOpenAIWSClientCloseError(coderws.StatusServiceRestart, openAIWSRestartReason, relayErr)
+	}
 	var firstOutputTimeoutErr *openAIWSPassthroughFirstOutputTimeoutError
 	if errors.As(relayErr, &firstOutputTimeoutErr) {
 		deadline := firstOutputTimeoutErr.deadline
-		// The relay ran over the WebSocket transport, so a missing managed
-		// proxy is an unknown route (http.DefaultClient), not a direct one.
-		wsProxyID, wsProxyName := opsUpstreamWSProxyAttribution(account)
 		failoverErr := s.newOpenAIFirstOutputTimeoutError(
 			ctx,
 			c,
 			account,
-			wsProxyID,
-			wsProxyName,
+			openAIFirstOutputObservation{websocket: true},
 			deadline.startedAt,
 			deadline.requestModel,
 			deadline.reasoningEffort,
@@ -1626,6 +1660,9 @@ func openAIWSPassthroughRelayClientClose(exit openaiwsv2.RelayExit, completedTur
 		return 0, "", false
 	}
 	if !exit.Graceful && exit.Stage == "read_upstream" {
+		if coderws.CloseStatus(exit.Err) == coderws.StatusServiceRestart {
+			return coderws.StatusServiceRestart, openAIWSRestartReason, true
+		}
 		return coderws.StatusInternalError, "upstream websocket proxy failed", true
 	}
 	return 0, "", false

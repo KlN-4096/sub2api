@@ -31,6 +31,7 @@ const (
 	opsAccountIDKey              = "ops_account_id"
 	opsRoutingCapacityLimitedKey = "ops_routing_capacity_limited"
 	opsDedicatedErrorRecordedKey = "ops_dedicated_error_recorded"
+	opsClientDisconnectedKey     = "ops_client_disconnected"
 
 	opsUpstreamModelKey = service.OpsUpstreamModelKey
 	opsRequestTypeKey   = "ops_request_type"
@@ -1166,10 +1167,10 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 					logOpsStreamError(c, ops, status)
 					// 请求级带内结果不承载上游归因，此前尝试的上游错误仍按恢复行记录。
 					if opsStreamErrorsAllRequestScoped(streamErrs) {
-						logOpsRecoveredUpstream(c, ops, status)
+						logOpsUpstreamAttempts(c, ops, status)
 					}
 				} else {
-					logOpsRecoveredUpstream(c, ops, status)
+					logOpsUpstreamAttempts(c, ops, status)
 				}
 				return
 			}
@@ -1332,7 +1333,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 	}
 }
 
-func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, finalStatus int) {
+func logOpsUpstreamAttempts(c *gin.Context, ops *service.OpsService, finalStatus int) {
 	if c == nil || ops == nil || finalStatus >= 400 {
 		return
 	}
@@ -1386,10 +1387,17 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, finalStatu
 	entry.Severity = classifyOpsSeverity(entry.ErrorType, lastStatus)
 	entry.IsCountTokens = isCountTokensRequest(c)
 	entry.CreatedAt = time.Now()
-	entry.ErrorMessage = "Recovered upstream error"
+	outcome := "Recovered"
+	if c.GetBool(opsClientDisconnectedKey) {
+		// Only an explicit failure exit counts. A context canceled just
+		// after a successful response must not change its classification.
+		entry.StatusCode = statusClientClosedRequest
+		outcome = "Client disconnected after"
+	}
+	entry.ErrorMessage = outcome + " upstream error"
 	if lastStage == string(service.GatewayFailureStageAccountAuth) {
 		entry.ErrorPhase = string(service.GatewayFailureStageAccountAuth)
-		entry.ErrorMessage = "Recovered account authentication failure"
+		entry.ErrorMessage = outcome + " account authentication failure"
 	} else if lastStatus > 0 {
 		entry.ErrorMessage += " " + strconv.Itoa(lastStatus)
 	}

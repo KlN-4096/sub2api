@@ -22,6 +22,8 @@ type openAISSEWSBridge struct {
 	identity       [sha256.Size]byte
 	promptCacheKey string
 	isCodexCLI     bool
+	responsesLite  bool
+	clientInput    []byte // request-local view; never stored in the pool
 }
 
 func (s *OpenAIGatewayService) newOpenAISSEWSBridge(c *gin.Context, account *Account, body []byte, stream bool) *openAISSEWSBridge {
@@ -35,7 +37,8 @@ func (s *OpenAIGatewayService) newOpenAISSEWSBridge(c *gin.Context, account *Acc
 		return nil
 	}
 	key := getAPIKeyFromContext(c)
-	if key == nil || key.ID <= 0 || account.ID <= 0 || isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader)) {
+	lite := isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader))
+	if key == nil || key.ID <= 0 || account.ID <= 0 || (lite && !account.IsOpenAIOAuthLike()) {
 		return nil
 	}
 	// Inspect the original client envelope, not the normalized OAuth request
@@ -49,28 +52,44 @@ func (s *OpenAIGatewayService) newOpenAISSEWSBridge(c *gin.Context, account *Acc
 	// Do not scan a multi-MiB image history once for each missing header.
 	envelope := replaceOpenAIRawInput(body, input, nil)
 	raw := parseRawJSONView(envelope)
+	meta := raw.Get("client_metadata")
 	if raw.Get("stream").Type != gjson.True ||
 		raw.Get("previous_response_id").Exists() || raw.Get("conversation").Exists() ||
 		raw.Get("prompt").Exists() || raw.Get("background").Bool() ||
 		raw.Get("generate").Type == gjson.False || raw.Get("type").Exists() ||
-		hasDuplicateJSONObjectKeys(raw.Get("client_metadata")) {
-		return nil
-	}
-	thread := resolveOpenAIWSClientThreadID(c, envelope)
-	session := explicitOpenAIHeaderSessionID(c)
-	bodySession := strings.TrimSpace(raw.Get("client_metadata.session_id").Str)
-	if session == "" && thread == "" && bodySession == "" {
-		// A prompt cache key may be shared by many unrelated conversations.
+		(meta.Exists() && (!meta.IsObject() || hasDuplicateJSONObjectKeys(meta) || meta.Get(responsesLiteWSMetadataKey).Exists())) {
 		return nil
 	}
 	metadata := openAIWSExecutionTurnMetadata(c, envelope)
 	if metadata.RequestKind == openAIWSRequestKindCompaction || metadata.RequestKind == openAIWSRequestKindPrewarm {
 		return nil
 	}
+	identity := openAIResponsesSessionIdentity(c, account.ID, key, envelope)
+	if identity == nil {
+		return nil
+	}
 	cacheKey := raw.Get("prompt_cache_key").Str
+	encoded, _ := json.Marshal(append(identity, cacheKey, raw.Get("model").Str, lite))
+	return &openAISSEWSBridge{
+		identity: sha256.Sum256(encoded), promptCacheKey: cacheKey,
+		isCodexCLI:    openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator")) || s.cfg.Gateway.ForceCodexCLI,
+		responsesLite: lite, clientInput: openAIWSRawMessageFromResult(body, input),
+	}
+}
+
+// Both the bridge and timeout telemetry require explicit session identity,
+// not a prompt_cache_key which may be shared by unrelated conversations.
+func openAIResponsesSessionIdentity(c *gin.Context, accountID int64, key *APIKey, envelope []byte) []any {
+	raw := parseRawJSONView(envelope)
+	thread := resolveOpenAIWSClientThreadID(c, envelope)
+	bodySession := strings.TrimSpace(raw.Get("client_metadata.session_id").Str)
+	if thread == "" && bodySession == "" && explicitOpenAIHeaderSessionID(c) == "" {
+		return nil
+	}
+	metadata := openAIWSExecutionTurnMetadata(c, envelope)
 	identity := []any{
-		account.ID, getOpenAIGroupIDFromContext(c), key.ID, key.UserID, thread, metadata.ThreadID,
-		bodySession, raw.Get("client_metadata.thread_id").Str, cacheKey, raw.Get("model").Str,
+		accountID, getOpenAIGroupIDFromContext(c), key.ID, key.UserID, thread, metadata.ThreadID,
+		bodySession, raw.Get("client_metadata.thread_id").Str,
 		resolveOpenAIWSExecutionLane(c, envelope), openAIWSExecutionSubagent(c, envelope),
 		c.GetHeader(openAIWSWindowIDHeader), openAIWSPayloadCodexWindowID(envelope),
 	}
@@ -84,11 +103,7 @@ func (s *OpenAIGatewayService) newOpenAISSEWSBridge(c *gin.Context, account *Acc
 	for _, name := range explicitOpenAIHeaderSessionNames {
 		identity = append(identity, strings.TrimSpace(c.GetHeader(name)))
 	}
-	encoded, _ := json.Marshal(identity)
-	return &openAISSEWSBridge{
-		identity: sha256.Sum256(encoded), promptCacheKey: cacheKey,
-		isCodexCLI: openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator")) || s.cfg.Gateway.ForceCodexCLI,
-	}
+	return identity
 }
 
 // Include all model-affecting options in pool compatibility, not just model.
@@ -154,6 +169,10 @@ func (s *OpenAIGatewayService) forwardOpenAISSEWS(
 	if err != nil || req == nil {
 		return nil, err
 	}
+	// Keep the HTTP builder's mapped GPT-5.5 downgrade, including zstd, intact.
+	if bridge.responsesLite && openAIWSPayloadString(req, "model") == "gpt-5.5" {
+		return nil, nil
+	}
 	if err := validateOpenAIWSBearerToken(account, token); err != nil {
 		return nil, err
 	}
@@ -162,6 +181,10 @@ func (s *OpenAIGatewayService) forwardOpenAISSEWS(
 		return nil, err
 	}
 	payload := s.buildOpenAIWSCreatePayload(req, account)
+	if bridge.responsesLite {
+		// Codex puts this HTTP capability on every create, not the handshake.
+		setOpenAIWSClientMetadataIfMissing(payload, responsesLiteWSMetadataKey, "true")
+	}
 	if metadata, ok := payload["client_metadata"].(map[string]any); ok {
 		if state, _ := metadata[openAICodexTurnStateHeader].(string); s.openAICodexTurnStateMintedByOther(c, account, state) {
 			delete(metadata, openAICodexTurnStateHeader)
@@ -195,7 +218,17 @@ func (s *OpenAIGatewayService) forwardOpenAISSEWS(
 		}
 		attemptStart := time.Now()
 		acquireCtx, cancel := context.WithTimeout(ctx, s.openAIWSAcquireTimeout())
-		lease, err := s.getOpenAIWSConnPool().Acquire(acquireCtx, acquire)
+		pool := s.getOpenAIWSConnPool()
+		lease, err := pool.Acquire(acquireCtx, acquire)
+		if err == nil && account.IsOpenAIOAuthLike() && lease.AgeBefore() >= openAICodexWSRetireAge {
+			// Check the actual lease after any queue wait. The HTTP caller
+			// supplied a complete history; no create has been sent yet.
+			lease.MarkBroken()
+			lease.Release()
+			acquire.PreferredConnID = ""
+			acquire.ForceNewConn = true
+			lease, err = pool.Acquire(acquireCtx, acquire)
+		}
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -226,7 +259,7 @@ func (s *OpenAIGatewayService) forwardOpenAISSEWS(
 			s.writeOpenAIWSFallbackErrorResponse(c, account, wrapOpenAIWSFallback(classifyOpenAIWSAcquireError(err), err))
 			return nil, err
 		}
-		res, err := s.runOpenAISSEWSTurn(ctx, c, lease, acquire, payload, turnState, originalModel, mappedModel, effort, start, attemptStart, recovering)
+		res, err := s.runOpenAISSEWSTurn(ctx, c, lease, acquire, payload, bridge.clientInput, turnState, originalModel, mappedModel, effort, start, attemptStart, recovering)
 		if !recovering && errors.Is(err, errOpenAISSEWSLostCursor) && !openAIStreamClientOutputStarted(c, false) && ctx.Err() == nil {
 			recovering = true
 			s.openaiSSEWSMetrics.recoveries.Add(1)
@@ -244,7 +277,7 @@ func (s *OpenAIGatewayService) forwardOpenAISSEWS(
 
 func (s *OpenAIGatewayService) runOpenAISSEWSTurn(
 	ctx context.Context, c *gin.Context, lease *openAIWSConnLease, acquire openAIWSAcquireRequest,
-	payload map[string]any, turnState, originalModel, mappedModel string, effort *string,
+	payload map[string]any, clientInput []byte, turnState, originalModel, mappedModel string, effort *string,
 	start, attemptStart time.Time, recovering bool,
 ) (*OpenAIForwardResult, error) {
 	account := acquire.Account
@@ -260,7 +293,7 @@ func (s *OpenAIGatewayService) runOpenAISSEWSTurn(
 	if recovering {
 		prev = nil
 	}
-	frame, err := makeOpenAISSEWSFrame(c, account, payload, turnState, prev)
+	frame, err := makeOpenAISSEWSFrame(c, account, payload, clientInput, turnState, prev)
 	if err != nil {
 		return nil, err
 	}

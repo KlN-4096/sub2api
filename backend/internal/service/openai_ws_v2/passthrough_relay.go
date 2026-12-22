@@ -1103,6 +1103,11 @@ func parseUsageAndAccumulate(
 	if !usageResult.Exists() {
 		return Usage{}
 	}
+	// Responses sends usage:null while a turn is pending. It is neither
+	// a malformed counter nor an instruction to clear earlier usage.
+	if usageResult.Type == gjson.Null && !isTerminalEvent(eventType) {
+		return Usage{}
+	}
 	usageRaw := strings.TrimSpace(usageResult.Raw)
 	if usageRaw == "" || !strings.HasPrefix(usageRaw, "{") {
 		recordUsageParseFailure()

@@ -84,7 +84,8 @@ func newOpenAIWSUnsupportedModelSwitchError(model string) error {
 }
 
 func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
-	return err != nil && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) && !errors.Is(err, service.ErrOpenAIWSLocalCapacity) &&
+	return err != nil && coderws.CloseStatus(err) != coderws.StatusServiceRestart &&
+		!errors.Is(err, errOpenAIWSUnsupportedModelSwitch) && !errors.Is(err, service.ErrOpenAIWSLocalCapacity) &&
 		!errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) && !service.IsOpenAIWSSessionPreemptedError(err) &&
 		!errors.Is(err, service.ErrOpenAIRawRelayNotAccountFault)
 }
@@ -1176,6 +1177,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		if err != nil {
 			if result != nil && result.ClientDisconnect {
+				c.Set(opsClientDisconnectedKey, true)
 				reqLog.Info("openai.client_disconnected",
 					zap.Int64("account_id", account.ID),
 					zap.Error(err),

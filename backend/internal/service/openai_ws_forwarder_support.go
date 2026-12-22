@@ -265,6 +265,13 @@ func markOpenAIWSClientVisibleFailure(c *gin.Context, eventType string, payload 
 	if status == 0 && eventType == "error" {
 		status = int(gjson.GetBytes(payload, "status").Int())
 	}
+	if code == "websocket_connection_limit_reached" && (status == 0 || status == http.StatusBadRequest) {
+		// Preserve the upstream status and the retryable event on the wire.
+		// A provider socket lifetime is not invalid input from the client.
+		SetOpsUpstreamError(c, status, message, "")
+		MarkOpsStreamFailure(c, "upstream_error", code, message, http.StatusServiceUnavailable)
+		return
+	}
 	if status == 0 {
 		status = openAIWSErrorHTTPStatusFromRaw(code, errType)
 	}

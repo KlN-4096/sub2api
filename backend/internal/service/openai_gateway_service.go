@@ -552,6 +552,7 @@ type OpenAIGatewayService struct {
 	openaiOAuth429WindowCount           atomic.Int64
 	openaiWSRetryMetrics                openAIWSRetryMetrics
 	openaiSSEWSMetrics                  openAISSEWSMetrics
+	firstOutputTimeouts                 openAIFirstOutputTimeouts
 	responseHeaderFilter                *responseheaders.CompiledHeaderFilter
 	codexSnapshotThrottle               *accountWriteThrottle
 	modelAvailabilityDiagCache          modelAvailabilityDiagnosisCache
@@ -802,6 +803,7 @@ func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
 	}
 	s.openaiCompatSessionResponses.Close()
 	s.openaiCompatAnthropicDigestSessions.Close()
+	s.firstOutputTimeouts.runs.Close()
 	if s.openaiWSPool != nil {
 		s.openaiWSPool.Close()
 	}

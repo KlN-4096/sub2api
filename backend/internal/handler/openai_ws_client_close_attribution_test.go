@@ -123,6 +123,13 @@ func TestOpenAIWSIngressEndedByClient_AbnormalClosuresStillReportAccountFailure(
 	}
 }
 
+func TestOpenAIWSUpstreamRestartIsNotAccountFailure(t *testing.T) {
+	err := service.NewOpenAIWSClientCloseError(coderws.StatusServiceRestart, "upstream restarted",
+		fmt.Errorf("upstream read: %w", coderws.CloseError{Code: coderws.StatusServiceRestart}))
+	require.False(t, openAIWSIngressEndedByClient(err))
+	require.False(t, shouldReportOpenAIWSProxyAccountFailure(err))
+}
+
 // 不变式：同一条错误，日志侧与归因侧必须给出一致的结论。
 // summarizeWSCloseErrorForLog 一直用 coderws.CloseStatus 读关闭码，这正是缺陷时期
 // WARN 打印 close_status=1000(StatusNormalClosure) 却同时把账号记为故障的原因。

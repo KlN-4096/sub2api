@@ -269,16 +269,19 @@ func openAIWorkProgress(eventType string, payload []byte) bool {
 	return openAIStreamToolStarted(eventType, payload)
 }
 
-// newOpenAIFirstOutputTimeoutError records the timeout as an upstream attempt
-// and returns the failover error. proxyID/proxyName are supplied by the caller
-// because the same deadline is enforced over HTTP and WebSocket transports,
-// whose direct-route semantics differ (see opsUpstreamWSProxyAttribution).
+// Use the actual upstream transport: the HTTP SSE reader also consumes
+// bridged WS frames. Only record bounded event names, not response IDs.
+type openAIFirstOutputObservation struct {
+	websocket    bool
+	firstFrameMs *int
+	progress     string
+}
+
 func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutError(
 	ctx context.Context,
 	c *gin.Context,
 	account *Account,
-	proxyID *int64,
-	proxyName string,
+	observation openAIFirstOutputObservation,
 	startTime time.Time,
 	originalModel string,
 	reasoningEffort string,
@@ -292,10 +295,23 @@ func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutError(
 		return qualityGuardFailure(qualityGuardTimeoutMessage)
 	}
 	elapsed := time.Since(startTime)
+	proxyID, proxyName := opsUpstreamProxyAttribution(account)
+	transport := "http_sse"
+	if observation.websocket {
+		proxyID, proxyName = opsUpstreamWSProxyAttribution(account)
+		transport = "ws_v2"
+	}
+	detail := fmt.Sprintf("phase=%s elapsed_ms=%d timeout_ms=%d transport=%s", phase, elapsed.Milliseconds(), timeout.Milliseconds(), transport)
+	if observation.firstFrameMs != nil {
+		detail += fmt.Sprintf(" first_frame_ms=%d", *observation.firstFrameMs)
+	}
+	if observation.progress != "" {
+		detail += " progress=" + observation.progress
+	}
 	logger.LegacyPrintf(
 		"service.openai_gateway",
-		"OpenAI first output timeout: account=%d model=%s effort=%s phase=%s elapsed=%s limit=%s",
-		account.ID, originalModel, reasoningEffort, phase, elapsed, timeout,
+		"OpenAI first output timeout: account=%d model=%s effort=%s %s",
+		account.ID, originalModel, reasoningEffort, detail,
 	)
 	requestID := strings.TrimSpace(responseHeaders.Get("x-request-id"))
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -304,7 +320,7 @@ func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutError(
 		Platform:  account.Platform, AccountID: account.ID, AccountName: account.Name,
 		UpstreamStatusCode: http.StatusGatewayTimeout, UpstreamRequestID: requestID,
 		Kind: "first_output_timeout", Message: "OpenAI upstream produced no semantic output before the deadline",
-		Detail: fmt.Sprintf("phase=%s elapsed_ms=%d timeout_ms=%d", phase, elapsed.Milliseconds(), timeout.Milliseconds()),
+		Detail: detail,
 	})
 	if s.rateLimitService != nil {
 		s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)

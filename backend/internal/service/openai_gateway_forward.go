@@ -32,6 +32,14 @@ func (s *OpenAIGatewayService) Forward(
 	// 新增一条能打到 chatgpt.com 的转发入口时要照抄这两行。
 	ctx, gwpoolSink := withOpenAIGatewayPoolSink(ctx, c)
 	defer func() { gwpoolSink.publish(result) }()
+	if account != nil && account.IsOpenAI() && GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP && isCodexResponsesOptionsPath(c) {
+		// Observe the original HTTP turn, never a socket-local delta or a
+		// rebuilt failover frame. No retry or scheduling decision depends on it.
+		started := time.Now()
+		defer func(input []byte) {
+			s.firstOutputTimeouts.observe(c, account.ID, input, started, err)
+		}(body)
+	}
 	if openaivideo.File(ctx) != nil || openaivideo.SingleTurn(ctx) {
 		return s.forwardOpenAICodexVideoRead(ctx, c, account, body)
 	}
@@ -1253,7 +1261,7 @@ func (s *OpenAIGatewayService) Forward(
 			}
 			headerGuard.close()
 			return nil, s.newOpenAIFirstOutputTimeoutError(
-				ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
+				ctx, c, account, openAIFirstOutputObservation{},
 				startTime, originalModel, reasoningEffortValue,
 				firstOutputTimeout, "response_headers", nil,
 			)

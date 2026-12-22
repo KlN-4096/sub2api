@@ -279,6 +279,26 @@ func TestHelperFunctionsCoverage(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestRelayProgressNullUsageIsNotAParseFailure(t *testing.T) {
+	state := &relayState{}
+	var failures []string
+	observe := func(event, raw string) {
+		parseUsageAndAccumulate(state, []byte(raw), event, func(kind, _ string) {
+			failures = append(failures, kind)
+		})
+	}
+	observe("response.created", `{"response":{"usage":null}}`)
+	observe("response.in_progress", `{"usage":{"input_tokens":9,"output_tokens":3}}`)
+	observe("response.in_progress", `{"usage":null}`)
+	require.Empty(t, failures)
+	require.Equal(t, Usage{InputTokens: 9, OutputTokens: 3}, state.turnUsage)
+	observe("response.in_progress", `{"response":{"usage":"null"}}`)
+	observe("response.completed", `{"response":{"usage":null}}`)
+	require.Equal(t, []string{"response.in_progress", "response.completed"}, failures)
+	observe("response.completed", `{"response":{"usage":{"input_tokens":10,"output_tokens":6}}}`)
+	require.Equal(t, Usage{InputTokens: 10, OutputTokens: 6}, finalizeRelayTurnUsage(state))
+}
+
 func TestParseUsageAndEnrichCoverage(t *testing.T) {
 	t.Parallel()
 

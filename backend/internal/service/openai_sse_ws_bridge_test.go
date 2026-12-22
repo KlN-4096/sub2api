@@ -323,6 +323,189 @@ func TestSSEWSBridgeToolContinuationAndBilling(t *testing.T) {
 	require.JSONEq(t, "["+toolResult+"]", gjson.GetBytes(conn.rawWrites[1], "input").Raw)
 }
 
+func TestSSEWSBridgeResponsesLite(t *testing.T) {
+	const prefix = `{"type":"additional_tools","role":"developer","id":"at_1","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]}`
+	const historySize = 1 << 20
+	history := `{"type":"message","role":"user","content":[{"type":"input_text","text":"` + strings.Repeat("a", historySize) + `"}]}`
+	for _, passthrough := range []bool{false, true} {
+		t.Run(fmt.Sprintf("passthrough=%t", passthrough), func(t *testing.T) {
+			svc, _ := newSSEBridgeTestService(t, "")
+			account := wireProfileTestAccount(true)
+			account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSModeWSBridge
+			account.Extra["openai_passthrough"] = passthrough
+			conn := &openAIWSCaptureConn{events: [][]byte{sseBridgeCompleted("resp_one"), sseBridgeCompleted("resp_two")}}
+			dialer := &openAIWSCaptureDialer{conn: conn}
+			svc.openaiWSPool.setClientDialerForTest(dialer)
+			for i, input := range []string{history, history + "," + sseBridgeReply + "," + sseBridgeNext} {
+				body := []byte(`{"model":"gpt-6.3-astra","stream":true,"store":false,"parallel_tool_calls":false,"reasoning":{"effort":"medium","context":"all_turns"},"client_metadata":{"keep":"yes"},"input":[` + prefix + "," + input + `]}`)
+				c := newConvTestContext(t, body)
+				c.Request.Header.Set(responsesLiteHeader, "true")
+				SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+				result, err := svc.Forward(context.Background(), c, account, body)
+				require.NoError(t, err)
+				require.Equal(t, RequestTypeWSV2, result.UpstreamRequestType)
+				require.False(t, result.OpenAIWSMode)
+				require.Len(t, conn.rawWrites, i+1)
+				frame := conn.rawWrites[i]
+				require.Equal(t, `"true"`, gjson.GetBytes(frame, "client_metadata."+responsesLiteWSMetadataKey).Raw)
+				require.Equal(t, "yes", gjson.GetBytes(frame, "client_metadata.keep").Str)
+				require.Equal(t, "all_turns", gjson.GetBytes(frame, "reasoning.context").Str)
+				require.Equal(t, gjson.False, gjson.GetBytes(frame, "parallel_tool_calls").Type)
+				if i == 0 {
+					require.Equal(t, "additional_tools", gjson.GetBytes(frame, "input.0.type").Str)
+				} else {
+					require.Equal(t, "resp_one", gjson.GetBytes(frame, "previous_response_id").Str)
+					require.JSONEq(t, "["+sseBridgeNext+"]", gjson.GetBytes(frame, "input").Raw)
+				}
+			}
+			require.Empty(t, dialer.lastHeaders.Get(responsesLiteHeader))
+			require.Equal(t, 1, dialer.DialCount())
+			require.Nil(t, sseBridgeHTTP(t, svc).lastReq)
+			require.Greater(t, len(conn.rawWrites[0]), historySize)
+			require.Less(t, len(conn.rawWrites[1]), 4096)
+			require.Greater(t, svc.SnapshotOpenAIWSPerformanceMetrics().SSEBridge.SavedJSONBytes, int64(historySize))
+		})
+	}
+}
+
+func TestSSEWSBridgeLiteBoundaryAndFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, model string
+		wantDial    int
+		wantHeader  bool
+	}{
+		{"oversized", "gpt-6.3-astra", 1, true},
+		{"mapped-gpt55", "gpt-5.5", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _ := newSSEBridgeTestService(t, "")
+			account := wireProfileTestAccount(false)
+			account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSModeWSBridge
+			dialer := &openAIWSCaptureDialer{conn: &openAIWSCaptureConn{}, handshake: http.Header{}}
+			dialer.handshake.Set(openAIWSMaxMessageBytesHeader, "100")
+			svc.openaiWSPool.setClientDialerForTest(dialer)
+			body := []byte(`{"model":"` + tc.model + `","stream":true,"input":[` + sseBridgeFirst + `]}`)
+			c := newConvTestContext(t, body)
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			plain := svc.newOpenAISSEWSBridge(c, account, body, true)
+			require.NotNil(t, plain)
+			c.Request.Header.Set(responsesLiteHeader, "true")
+			lite := svc.newOpenAISSEWSBridge(c, account, body, true)
+			require.NotNil(t, lite)
+			require.NotEqual(t, plain.identity, lite.identity)
+			res, err := svc.Forward(context.Background(), c, account, body)
+			require.NoError(t, err)
+			require.Equal(t, RequestTypeStream, res.UpstreamRequestType)
+			require.Equal(t, tc.wantDial, dialer.DialCount())
+			require.Empty(t, dialer.conn.rawWrites)
+			up := sseBridgeHTTP(t, svc)
+			require.NotNil(t, up.lastReq)
+			require.Equal(t, tc.wantHeader, isOpenAIResponsesLiteHeader(up.lastReq.Header.Get(responsesLiteHeader)))
+			require.False(t, isOpenAIResponsesLiteWebSocketPayload(up.lastBody))
+			require.False(t, gjson.GetBytes(up.lastBody, "previous_response_id").Exists())
+			require.Equal(t, "true", c.GetHeader(responsesLiteHeader))
+		})
+	}
+}
+
+func TestSSEWSBridgePiToolReplay(t *testing.T) {
+	const reasoning = `{"id":"rs_1","type":"reasoning","encrypted_content":"cipher","summary":[]}`
+	const tool = `{"type":"function_call","id":"fc_item","call_id":"call_1","name":"lookup","arguments":"{\"path\": \"a/b\"}","status":"completed"}`
+	const result = `{"type":"function_call_output","call_id":"call_1","output":"ok"}`
+	for _, tc := range []struct {
+		ua          string
+		passthrough bool
+	}{
+		{"pi/1.10.0", false},
+		{"pi/1.10.0", true},
+		{"unrecognized-sdk/1", false},
+		{"", true},
+	} {
+		t.Run(fmt.Sprintf("%s/passthrough=%t", tc.ua, tc.passthrough), func(t *testing.T) {
+			svc, _ := newSSEBridgeTestService(t, "")
+			account := wireProfileTestAccount(true)
+			account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSModeWSBridge
+			account.Extra["openai_passthrough"] = tc.passthrough
+			conn := &openAIWSCaptureConn{events: [][]byte{
+				[]byte(`{"type":"response.output_item.done","output_index":0,"item":` + reasoning + `}`),
+				[]byte(`{"type":"response.output_item.done","output_index":1,"item":` + tool + `}`),
+				[]byte(`{"type":"response.completed","response":{"id":"resp_tool","status":"completed","output":[` + reasoning + `,` + tool + `],"usage":{"input_tokens":5,"output_tokens":2}}}`),
+				sseBridgeCompleted("resp_result"),
+				sseBridgeCompleted("resp_next"),
+			}}
+			svc.openaiWSPool.setClientDialerForTest(&openAIWSCaptureDialer{conn: conn})
+			// pi 1.10 replays the reasoning signature and JSON.stringify(toolCall.arguments).
+			replay := strings.Replace(tool, `: \"a/b`, `:\"a/b`, 1)
+			for _, body := range [][]byte{
+				sseBridgeBody(sseBridgeFirst),
+				sseBridgeBody(sseBridgeFirst, reasoning, replay, result),
+				sseBridgeBody(sseBridgeFirst, reasoning, replay, result, `{"role":"assistant","content":"ok"}`, sseBridgeNext),
+			} {
+				c, _ := sseBridgeContext()
+				c.Request.Header.Set("User-Agent", tc.ua)
+				r, err := svc.Forward(context.Background(), c, account, body)
+				require.NoError(t, err)
+				require.Equal(t, RequestTypeWSV2, r.UpstreamRequestType)
+			}
+			require.Len(t, conn.rawWrites, 3)
+			require.Equal(t, "resp_tool", conn.writes[1]["previous_response_id"], "%s", gjson.GetBytes(conn.rawWrites[1], "input").Raw)
+			require.JSONEq(t, "["+result+"]", gjson.GetBytes(conn.rawWrites[1], "input").Raw)
+			require.Equal(t, "resp_result", conn.writes[2]["previous_response_id"])
+			require.JSONEq(t, "["+sseBridgeNext+"]", gjson.GetBytes(conn.rawWrites[2], "input").Raw)
+		})
+	}
+}
+
+func TestSSEWSBridgeNormalizedReplayRequiresExactToolIdentity(t *testing.T) {
+	const reasoning = `{"type":"reasoning","id":"rs_a","encrypted_content":"cipher","summary":[]}`
+	const call = `{"id":"fc_item","type":"function_call","call_id":"call_a","name":"lookup","arguments":"{\"n\": 9007199254740993, \"s\": \"x y\"}"}`
+	const result = `{"type":"function_call_output","call_id":"call_a","output":"done"}`
+	const custom = `{"id":"ctc_item","type":"custom_tool_call","call_id":"call_b","name":"test","input":"unmodified  text"}`
+	const customResult = `{"type":"custom_tool_call_output","call_id":"call_b","output":"done"}`
+	c, _ := sseBridgeContext()
+	account := wireProfileTestAccount(false)
+	build := func(prev *openAISSEWSCursor, items ...string) openAISSEWSFrame {
+		t.Helper()
+		body := sseBridgeBody(items...)
+		normalized := strings.NewReplacer(`"id":"rs_a",`, "", `"id":"rs_b",`, "", `"call_a"`, `"fc_a"`, `"call_b"`, `"ctc_b"`).Replace(string(body))
+		payload, err := openAISSEWSRequest([]byte(normalized))
+		require.NoError(t, err)
+		frame, err := makeOpenAISSEWSFrame(c, account, payload, []byte(parseRawJSONView(body).Get("input").Raw), "", prev)
+		require.NoError(t, err)
+		return frame
+	}
+	first := build(nil, sseBridgeFirst)
+	first.next.observeOutput("response.completed", []byte(`{"response":{"id":"resp_1","output":[`+reasoning+`,`+call+`,`+custom+`]}}`))
+	replay := strings.ReplaceAll(strings.ReplaceAll(call, ": ", ":"), ", ", ",")
+	second := build(&first.next, sseBridgeFirst, reasoning, replay, custom, customResult, result)
+	require.Equal(t, "delta", second.reason)
+	require.JSONEq(t, "["+customResult+","+result+"]", gjson.GetBytes(second.data, "input").Raw)
+	full := build(nil, sseBridgeFirst, reasoning, replay, custom, customResult, result)
+	require.Equal(t, len(full.data), second.fullBytes)
+	second.next.observeOutput("response.completed", sseBridgeCompleted("resp_2"))
+	changedID := build(&second.next, sseBridgeFirst, reasoning, strings.Replace(replay, "call_a", "fc_a", 1), custom,
+		customResult, strings.Replace(result, "call_a", "fc_a", 1), sseBridgeReply, sseBridgeNext)
+	require.NotEqual(t, "delta", changedID.reason, "call IDs cannot be changed in older turns either")
+	for name, items := range map[string][]string{
+		"cipher":      {strings.Replace(reasoning, "cipher", "new", 1), replay, custom, result, customResult},
+		"reasoningID": {strings.Replace(reasoning, "rs_a", "rs_b", 1), replay, custom, result, customResult},
+		"callID":      {reasoning, strings.Replace(replay, "call_a", "fc_a", 1), custom, result, customResult},
+		"toolID":      {reasoning, strings.Replace(replay, "fc_item", "fc_new", 1), custom, result, customResult},
+		"resultID":    {reasoning, replay, custom, strings.Replace(result, "call_a", "fc_a", 1), customResult},
+		"precision":   {reasoning, strings.Replace(replay, "0993", "0992", 1), custom, result, customResult},
+		"spaceInText": {reasoning, strings.Replace(replay, "x y", "xy", 1), custom, result, customResult},
+		"customText":  {reasoning, replay, strings.Replace(custom, "  ", " ", 1), result, customResult},
+		"duplicate":   {reasoning, replay, custom, strings.Replace(result, `"call_id":`, `"call_id":"call_x","call_id":`, 1), customResult},
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := build(&first.next, append([]string{sseBridgeFirst}, items...)...)
+			require.NotEqual(t, "delta", changed.reason)
+			require.False(t, gjson.GetBytes(changed.data, "previous_response_id").Exists())
+			require.Equal(t, int64(6), gjson.GetBytes(changed.data, "input.#").Int())
+		})
+	}
+}
+
 func TestSSEWSBridgePreservesPassthroughClientToolAdaptation(t *testing.T) {
 	svc, account := newSSEBridgeTestService(t, "")
 	account.Extra["openai_passthrough"] = true
@@ -369,6 +552,7 @@ func TestSSEWSBridgeOnlyEligibleRequests(t *testing.T) {
 			c.Request.Header.Set(openAIWSTurnMetadataHeader, `{"request_kind":"prewarm"}`)
 		}},
 		{"other_endpoint", func(c *gin.Context, _ *Account) { c.Request.URL.Path = "/v1/chat/completions" }},
+		{"api_key_lite", func(c *gin.Context, _ *Account) { c.Request.Header.Set(responsesLiteHeader, "true") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := sseBridgeContext()
@@ -385,6 +569,7 @@ func TestSSEWSBridgeOnlyEligibleRequests(t *testing.T) {
 		{"stream", false}, {"background", true}, {"generate", false}, {"prompt", "prompt_id"},
 		{"conversation", "conv_1"}, {"input", "one-off"}, {"previous_response_id", "resp_client"},
 		{"input.0.type", "compaction_trigger"},
+		{"client_metadata", "not-an-object"}, {"client_metadata." + responsesLiteWSMetadataKey, "true"},
 	} {
 		modified, err := sjson.SetBytes(body, change.key, change.value)
 		require.NoError(t, err)
@@ -408,6 +593,30 @@ func TestSSEWSBridgeOnlyEligibleRequests(t *testing.T) {
 		*flag = !*flag
 	}
 	require.NoError(t, validateScopedOpenAIOptions([]byte(`{"openai_oauth_responses_websockets_v2_mode":"ws_bridge"}`)))
+}
+
+func TestSSEWSBridgeRenewsOldSubscriptionSocketBeforeSending(t *testing.T) {
+	svc, _ := newSSEBridgeTestService(t, "")
+	account := wireProfileTestAccount(true)
+	account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSModeWSBridge
+	first := &openAIWSCaptureConn{events: [][]byte{sseBridgeCompleted("resp_a"), sseBridgeCompleted("resp_wrong")}}
+	fresh := &openAIWSCaptureConn{events: [][]byte{sseBridgeCompleted("resp_b")}}
+	dialer := &openAIWSQueueDialer{conns: []openAIWSClientConn{first, fresh}}
+	svc.openaiWSPool.setClientDialerForTest(dialer)
+	sseBridgeForward(t, svc, account, sseBridgeBody(sseBridgeFirst))
+	ap := svc.openaiWSPool.getOrCreateAccountPool(account.ID)
+	ap.mu.Lock()
+	for _, conn := range ap.conns {
+		conn.createdAtNano.Store(time.Now().Add(-59 * time.Minute).UnixNano())
+	}
+	ap.lastCleanupAt = time.Now()
+	ap.mu.Unlock()
+	sseBridgeForward(t, svc, account, sseBridgeBody(sseBridgeFirst, sseBridgeReply, sseBridgeNext))
+	require.Equal(t, 2, dialer.DialCount())
+	require.Len(t, first.rawWrites, 1)
+	require.Len(t, fresh.rawWrites, 1)
+	require.False(t, gjson.GetBytes(fresh.rawWrites[0], "previous_response_id").Exists())
+	require.Len(t, gjson.GetBytes(fresh.rawWrites[0], "input").Array(), 3)
 }
 
 func TestSSEWSBridgeSessionIsolationAndColdReconnect(t *testing.T) {
@@ -719,10 +928,11 @@ func TestSSEWSBridgeHistoryIsAnExactPrefix(t *testing.T) {
 	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
 	build := func(prev *openAISSEWSCursor, items ...string) openAISSEWSFrame {
 		t.Helper()
-		payload, err := openAISSEWSRequest(sseBridgeBody(items...))
+		body := sseBridgeBody(items...)
+		payload, err := openAISSEWSRequest(body)
 		require.NoError(t, err)
 		payload["type"] = "response.create"
-		frame, err := makeOpenAISSEWSFrame(c, account, payload, "", prev)
+		frame, err := makeOpenAISSEWSFrame(c, account, payload, []byte(parseRawJSONView(body).Get("input").Raw), "", prev)
 		require.NoError(t, err)
 		return frame
 	}
@@ -741,6 +951,10 @@ func TestSSEWSBridgeHistoryIsAnExactPrefix(t *testing.T) {
 		"encrypted_changed":   {original, strings.Replace(encrypted, "cipher-a", "cipher-b", 1), call, result},
 		"call_id_changed":     {original, encrypted, strings.Replace(call, "call_1", "call_2", 1), result},
 		"arguments_changed":   {original, encrypted, strings.Replace(call, `:1}`, `:2}`, 1), result},
+		"result_changed_id":   {original, encrypted, call, strings.Replace(result, "call_1", "call_2", 1)},
+		"result_changed_type": {original, encrypted, call, strings.Replace(result, "function_call", "custom_tool_call", 1)},
+		"result_missing":      {original, encrypted, call, sseBridgeNext},
+		"result_duplicate":    {original, encrypted, call, result, result},
 		"response_missing":    {original, result},
 		"compacted":           {`{"type":"compaction","encrypted_content":"new"}`, sseBridgeNext},
 		"compaction_boundary": {original, encrypted, call, `{"type":"compaction","encrypted_content":"new"}`},
