@@ -2821,7 +2821,7 @@ describe('EditAccountModal', () => {
     shadowWrapper.unmount()
   })
 
-  it('setup-token account can select and submit OAuth WS mode', async () => {
+  it.each(['http_bridge', 'ws_bridge'])('setup-token account can select and submit OAuth WS mode %s', async (mode) => {
     const account = buildOpenAISetupTokenAccount()
     updateAccountMock.mockReset()
     checkMixedChannelRiskMock.mockReset()
@@ -2830,11 +2830,11 @@ describe('EditAccountModal', () => {
 
     const wrapper = mountModal(account)
 
-    await wrapper.get('[data-testid="edit-openai-ws-mode-select"]').setValue('http_bridge')
+    await wrapper.get('[data-testid="edit-openai-ws-mode-select"]').setValue(mode)
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
-    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_oauth_responses_websockets_v2_mode).toBe('http_bridge')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_oauth_responses_websockets_v2_mode).toBe(mode)
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_oauth_responses_websockets_v2_enabled).toBe(true)
   })
 

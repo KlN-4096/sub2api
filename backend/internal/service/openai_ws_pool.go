@@ -78,6 +78,9 @@ type openAIWSAcquireRequest struct {
 	HeadersFactory  func(context.Context, http.Header) (http.Header, error)
 	ProxyURL        string
 	PreferredConnID string
+	// SSEBridgeScope is an opaque, local-only conversation and request-options
+	// digest. It is never a wire header or shared with native WS clients.
+	SSEBridgeScope string
 	// ForceNewConn: 强制本次获取新连接（避免复用导致连接内续链状态互相污染）。
 	ForceNewConn bool
 	// ForcePreferredConn: 强制本次只使用 PreferredConnID，禁止漂移到其它连接。
@@ -85,6 +88,7 @@ type openAIWSAcquireRequest struct {
 }
 
 type openAIWSHandshakeCompatibilityKey struct {
+	sseBridgeScope      string
 	wsURL               string
 	proxyURL            string
 	userAgent           string
@@ -312,6 +316,8 @@ type openAIWSConn struct {
 	handshakeHeaders       http.Header
 	handshakeCompatibility openAIWSHandshakeCompatibilityKey
 	routingAffinity        string
+	// Only the exclusive lease owner reads or replaces this socket's cursor.
+	sseBridgeCursor *openAISSEWSCursor
 
 	leaseCh   chan struct{}
 	closedCh  chan struct{}
@@ -1621,6 +1627,11 @@ func (p *openAIWSConnPool) recordLastSuccessfulAcquire(accountID int64, generati
 		ap.mu.Unlock()
 		return
 	}
+	if req.SSEBridgeScope != "" {
+		// Prewarming an unrelated socket cannot extend a conversation.
+		// Keep only capacity information, not the session's handshake.
+		req = openAIWSAcquireRequest{Account: req.Account, SSEBridgeScope: req.SSEBridgeScope}
+	}
 	ap.lastAcquire = cloneOpenAIWSAcquireRequestPtr(&req)
 	ap.mu.Unlock()
 }
@@ -1921,7 +1932,7 @@ func (p *openAIWSConnPool) ensureTargetIdleAsync(accountID int64) {
 	}
 	ap.mu.Lock()
 	defer ap.mu.Unlock()
-	if ap.lastAcquire == nil {
+	if ap.lastAcquire == nil || ap.lastAcquire.SSEBridgeScope != "" {
 		return
 	}
 	if ap.prewarmActive {
@@ -2463,6 +2474,7 @@ func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
 func normalizeOpenAIWSHandshakeCompatibility(req openAIWSAcquireRequest) openAIWSHandshakeCompatibilityKey {
 	account, headers := req.Account, req.Headers
 	key := openAIWSHandshakeCompatibilityKey{
+		sseBridgeScope:     req.SSEBridgeScope,
 		wsURL:              stringsTrim(req.WSURL),
 		proxyURL:           stringsTrim(req.ProxyURL),
 		userAgent:          normalizeOpenAIWSStableIdentityHeader(headers, "user-agent"),

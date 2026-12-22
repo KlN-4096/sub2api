@@ -434,21 +434,21 @@ describe('BulkEditAccountModal', () => {
     expect(wrapper.find('#bulk-edit-openai-flatten-namespaces-enabled').exists()).toBe(false)
   })
 
-  it('OpenAI OAuth 批量编辑应提交 OAuth 专属 WS mode 字段（含 http_bridge）', async () => {
+  it.each(['http_bridge', 'ws_bridge'])('OpenAI OAuth 批量编辑应提交 OAuth 专属 WS mode 字段（%s）', async (mode) => {
     const wrapper = mountModal({
       selectedPlatforms: ['openai'],
       selectedTypes: ['oauth']
     })
 
     await wrapper.get('#bulk-edit-openai-ws-mode-enabled').setValue(true)
-    await wrapper.get('[data-testid="bulk-edit-openai-ws-mode-select"]').setValue('http_bridge')
+    await wrapper.get('[data-testid="bulk-edit-openai-ws-mode-select"]').setValue(mode)
     await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
     await flushPromises()
 
     expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
     expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
       extra: {
-        openai_oauth_responses_websockets_v2_mode: 'http_bridge',
+        openai_oauth_responses_websockets_v2_mode: mode,
         openai_oauth_responses_websockets_v2_enabled: true
       }
     })
@@ -520,21 +520,21 @@ describe('BulkEditAccountModal', () => {
     expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
   })
 
-  it('OpenAI API Key 批量编辑应提交 API Key 专属 WS mode 字段', async () => {
+  it.each(['ctx_pool', 'ws_bridge'])('OpenAI API Key 批量编辑应提交 API Key 专属 WS mode 字段（%s）', async (mode) => {
     const wrapper = mountModal({
       selectedPlatforms: ['openai'],
       selectedTypes: ['apikey']
     })
 
     await wrapper.get('#bulk-edit-openai-apikey-ws-mode-enabled').setValue(true)
-    await wrapper.get('[data-testid="bulk-edit-openai-apikey-ws-mode-select"]').setValue('ctx_pool')
+    await wrapper.get('[data-testid="bulk-edit-openai-apikey-ws-mode-select"]').setValue(mode)
     await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
     await flushPromises()
 
     expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
     expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
       extra: {
-        openai_apikey_responses_websockets_v2_mode: 'ctx_pool',
+        openai_apikey_responses_websockets_v2_mode: mode,
         openai_apikey_responses_websockets_v2_enabled: true
       }
     })

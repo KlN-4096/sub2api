@@ -315,6 +315,7 @@ type OpenAIWSPerformanceMetricsSnapshot struct {
 	Pool      OpenAIWSPoolMetricsSnapshot      `json:"pool"`
 	Retry     OpenAIWSRetryMetricsSnapshot     `json:"retry"`
 	Transport OpenAIWSTransportMetricsSnapshot `json:"transport"`
+	SSEBridge OpenAISSEWSMetricsSnapshot       `json:"sse_bridge"`
 }
 
 func (s *OpenAIGatewayService) SnapshotOpenAIWSPerformanceMetrics() OpenAIWSPerformanceMetricsSnapshot {
@@ -325,6 +326,7 @@ func (s *OpenAIGatewayService) SnapshotOpenAIWSPerformanceMetrics() OpenAIWSPerf
 	if pool == nil {
 		return snapshot
 	}
+	snapshot.SSEBridge = s.openaiSSEWSMetrics.snapshot()
 	snapshot.Pool = pool.SnapshotMetrics()
 	snapshot.Transport = pool.SnapshotTransportMetrics()
 	return snapshot
