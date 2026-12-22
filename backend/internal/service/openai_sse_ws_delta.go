@@ -10,9 +10,12 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+const codexTurnUUIDLength = 36
 
 // Only the immediately preceding completed turn on this physical socket can
 // supply previous_response_id. Never cache a prompt, tool result or media blob.
@@ -22,16 +25,18 @@ type openAISSEWSCursor struct {
 	inputHash   [sha256.Size]byte
 	clientCount int
 	clientHash  [sha256.Size]byte
+	turnHash    [sha256.Size]byte
 	output      openAISSEWSOutput
 	minOutputs  int
 }
 
 type openAISSEWSOutput struct {
-	count   int
-	digest  [sha256.Size]byte
-	ids     [sha256.Size]byte
-	hasIDs  bool
-	invalid bool
+	count     int
+	digest    [sha256.Size]byte
+	ids       [sha256.Size]byte
+	replayIDs [sha256.Size]byte
+	hasIDs    bool
+	invalid   bool
 }
 
 // Codex replays typed items, omitting server IDs, completed status and empty
@@ -65,6 +70,14 @@ func (o *openAISSEWSOutput) add(item map[string]any) {
 			delete(item, "id")
 		}
 		o.ids = sha256.Sum256(append(o.ids[:], []byte(id)...))
+		// store=false clients can omit encrypted reasoning IDs while
+		// preserving the IDs of messages and tool calls. Compare against
+		// that exact sequence too, never discard a supplied ID.
+		cipher, _ := item["encrypted_content"].(string)
+		if item["type"] == "reasoning" && strings.HasPrefix(id, "rs_") && len(id) > len("rs_") && cipher != "" {
+			id = ""
+		}
+		o.replayIDs = sha256.Sum256(append(o.replayIDs[:], []byte(id)...))
 		if item["type"] == "function_call" {
 			// Clients such as pi parse and reserialize arguments. Only remove
 			// insignificant JSON whitespace; keep strings, numbers, order and
@@ -126,13 +139,55 @@ func decodeOpenAISSEWSOutput(raw string) map[string]any {
 	return item
 }
 
-func (o *openAISSEWSOutput) addRaw(raw string) {
-	o.add(decodeOpenAISSEWSOutput(raw))
+// Only the upstream may decorate output items with these fields. A client
+// replay normally omits both. Match both turn IDs to the actual outbound
+// request, and leave any unknown fields in the digest. Never edit the wire.
+func codexOutputTurnMetadata(item map[string]any, raw string, turnHash [sha256.Size]byte) bool {
+	meta, _ := item["metadata"].(map[string]any)
+	internal, _ := item["internal_chat_message_metadata_passthrough"].(map[string]any)
+	turn, _ := meta["turn_id"].(string)
+	if len(meta) != 1 || len(turn) != codexTurnUUIDLength || internal["turn_id"] != turn || sha256.Sum256([]byte(turn)) != turnHash {
+		return false
+	}
+	switch item["type"] {
+	case "reasoning":
+		if len(internal) != 1 {
+			return false
+		}
+	case "message":
+		tokens, ok := internal["content_token_count"].(json.Number)
+		if item["role"] != "assistant" || len(internal) != 3 || !ok {
+			return false
+		}
+		if n, err := tokens.Int64(); err != nil || n < 0 {
+			return false
+		}
+	case "function_call", "custom_tool_call":
+		if len(internal) != 2 {
+			return false
+		}
+	default:
+		return false
+	}
+	if _, ok := internal["create_time"].(json.Number); item["type"] != "reasoning" && !ok {
+		return false
+	}
+	return !hasDuplicateJSONObjectKeys(gjson.Get(raw, "metadata")) &&
+		!hasDuplicateJSONObjectKeys(gjson.Get(raw, "internal_chat_message_metadata_passthrough"))
 }
 
-func (o openAISSEWSOutput) matches(other openAISSEWSOutput) bool {
+func (o *openAISSEWSOutput) addRaw(raw string, turnHash [sha256.Size]byte) {
+	item := decodeOpenAISSEWSOutput(raw)
+	if codexOutputTurnMetadata(item, raw, turnHash) {
+		delete(item, "metadata")
+		delete(item, "internal_chat_message_metadata_passthrough")
+	}
+	o.add(item)
+}
+
+func (o *openAISSEWSOutput) matchesContent(other *openAISSEWSOutput) bool {
 	return !o.invalid && !other.invalid && o.count > 0 && o.count == other.count &&
-		o.digest == other.digest && (!other.hasIDs || o.ids == other.ids)
+		o.digest == other.digest
 }
 
 type openAISSEWSCall struct {
@@ -180,10 +235,10 @@ func (o openAISSEWSOutput) continuation(items []json.RawMessage, client []gjson.
 		}
 		replay.add(item)
 	}
-	if !o.matches(replay) {
-		if replay.hasIDs && o.ids != replay.ids {
-			return nil, 0, "output_id_changed"
-		}
+	if replay.hasIDs && o.ids != replay.ids && o.replayIDs != replay.ids {
+		return nil, 0, "output_id_changed"
+	}
+	if !o.matchesContent(&replay) {
 		return nil, 0, "output_changed"
 	}
 	return openAISSEWSToolResults(items[o.count:], client[o.count:], calls)
@@ -363,6 +418,13 @@ func makeOpenAISSEWSFrame(c *gin.Context, account *Account, payload map[string]a
 	}
 	frame.data = applyCodexWSFrameWireProfile(c, account, data, state)
 	frame.fullBytes = len(frame.data) + saved
+	// The wire profile may add timing fields but never changes this turn ID.
+	if account.IsOpenAIOAuthLike() {
+		meta, _ := payload["client_metadata"].(map[string]any)
+		if turn, _ := meta["turn_id"].(string); len(turn) == codexTurnUUIDLength && uuid.Validate(turn) == nil {
+			frame.next.turnHash = sha256.Sum256([]byte(turn))
+		}
+	}
 	return frame, nil
 }
 
@@ -382,7 +444,7 @@ func (next *openAISSEWSCursor) observeOutput(event string, data []byte) {
 			next.output.invalid = true
 			return
 		}
-		next.output.addRaw(gjson.Get(openAIWSPayloadStringView(data), "item").Raw)
+		next.output.addRaw(gjson.Get(openAIWSPayloadStringView(data), "item").Raw, next.turnHash)
 	case "response.completed", "response.done":
 		id := gjson.GetBytes(data, "response.id").String()
 		status := gjson.GetBytes(data, "response.status").String()
@@ -393,13 +455,19 @@ func (next *openAISSEWSCursor) observeOutput(event string, data []byte) {
 		if output := gjson.Get(openAIWSPayloadStringView(data), "response.output"); output.IsArray() {
 			var completed openAISSEWSOutput
 			output.ForEach(func(_, item gjson.Result) bool {
-				completed.addRaw(item.Raw)
+				completed.addRaw(item.Raw, next.turnHash)
 				return !completed.invalid
 			})
-			if completed.invalid || (completed.count > 0 && next.output.count > 0 && !completed.matches(next.output)) {
+			if completed.invalid {
 				return
 			}
 			if completed.count > 0 {
+				// The optional reasoning-ID projection is for client replay
+				// only, not for resolving contradictory upstream sequences.
+				if next.output.count > 0 && (!completed.matchesContent(&next.output) ||
+					(next.output.hasIDs && completed.ids != next.output.ids)) {
+					return
+				}
 				next.output = completed
 			}
 		}
