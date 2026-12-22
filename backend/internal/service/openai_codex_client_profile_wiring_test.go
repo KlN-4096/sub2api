@@ -104,8 +104,8 @@ func TestCodexAccountProfileReachesEveryOutboundPath(t *testing.T) {
 		requireModelsClientVersion(t, req.URL.String(), "0.163.0")
 	})
 	t.Run("account_test", func(t *testing.T) {
-		resp := newJSONResponse(http.StatusOK, "")
-		resp.Body = io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n"))
+		resp := newJSONResponse(http.StatusOK, successfulResponsesProbeSSE)
+		resp.Header.Set("Content-Type", "text/event-stream")
 		upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
 		account := profileWiringAccount()
 		account.Credentials = map[string]any{"access_token": "test-token"}
