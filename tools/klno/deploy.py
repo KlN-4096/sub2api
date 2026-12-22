@@ -130,6 +130,21 @@ def units(host):
     return result
 
 
+def byte_startup_log(started):
+    # The switch timestamp also covers the old worker draining its queries.
+    # Match the whole new invocation (supervisor and workers), not just MainPID.
+    state = run(["systemctl", "show", "sub2api", "-p", "InvocationID,ActiveState,NRestarts"])
+    fields = dict(line.split("=", 1) for line in state.splitlines())
+    invocation = fields.get("InvocationID", "")
+    assert re.fullmatch(r"[0-9a-f]{32}", invocation), "missing sub2api invocation ID"
+    assert fields.get("ActiveState") == "active" and fields.get("NRestarts") == "0", \
+        "sub2api inactive or restarted during deployment"
+    log = run(["journalctl", "-u", "sub2api", "_SYSTEMD_INVOCATION_ID=" + invocation,
+               "--since", "@" + started, "--no-pager", "-o", "cat"])
+    assert "Server started on " in log or "is READY and serving" in log, "missing startup journal"
+    return log
+
+
 def artifact(work, manifest):
     version, commit = manifest["version"], manifest["commit"]
     archive_name = f"sub2api_{version}_linux_amd64.tar.gz"
@@ -278,7 +293,7 @@ def rollout(host, work, manifest, old_sha):
     else:
         assert sha(live) == binary_sha
         run(["runuser", "-u", "postgres", "--", "pg_isready"])
-        log = run(["journalctl", "-u", "sub2api", "--since", "@" + started, "--no-pager", "-o", "cat"])
+        log = byte_startup_log(started)
     assert shutil.disk_usage(work).free > DISK_RESERVE
     startup_errors = sum(bool(re.search(r'(?i)(?:^panic:|\tERROR\t|"level"\s*:\s*"error")', line))
                          for line in log.splitlines())

@@ -178,6 +178,28 @@ class ReleaseTests(unittest.TestCase):
                     deploy.activate("byte", 8080, live, saved, {}, pending, "sha")
                 self.assertEqual(restore.called, not pending)
 
+    def test_byte_startup_excludes_old_worker_but_keeps_new_worker_errors(self):
+        invocation = "a" * 32
+        current = "INFO\tServer started on 127.0.0.1:8080\nworker\tERROR\tnew failure"
+
+        def read(args):
+            if args[0] == "systemctl":
+                return f"ActiveState=active\nNRestarts=0\nInvocationID={invocation}"
+            self.assertIn("@123", args)
+            if "_SYSTEMD_INVOCATION_ID=" + invocation not in args:
+                return "old\tERROR\tcanceling statement due to user request\n" + current
+            return current
+
+        with patch.object(deploy, "run", side_effect=read):
+            self.assertEqual(deploy.byte_startup_log("123"), current)
+
+    def test_byte_startup_rejects_missing_evidence_or_automatic_restart(self):
+        for invocation, restarts in (("", 0), ("a" * 32, 1), ("b" * 32, 0)):
+            state = f"ActiveState=active\nInvocationID={invocation}\nNRestarts={restarts}"
+            with self.subTest(invocation=invocation), patch.object(deploy, "run", side_effect=[state, "-- No entries --"]):
+                with self.assertRaises(AssertionError):
+                    deploy.byte_startup_log("123")
+
     def test_compose_only_one_match(self):
         text = "    image: old\n    image: db\n"
         self.assertEqual(deploy.compose_update(text, "old", "new"), "    image: new\n    image: db\n")
