@@ -267,6 +267,43 @@ func TestPassthroughLifecycle_LaterTurnPreOutputRateLimitRequestsReconnect(t *te
 	}
 }
 
+func TestPassthroughLifecycle_LaterTurnSubscriptionLimitNeverReplaysFirst(t *testing.T) {
+	upstream := newStagedPassthroughConn()
+	cfg := passthroughLifecycleConfig()
+	cfg.Gateway.OpenAIWS.OAuthEnabled = true
+	account := wireProfileTestAccount(false)
+	account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSModeWSBridge
+	account.Extra["openai_oauth_responses_websockets_v2_enabled"] = true
+	server, serverErr := startPassthroughLifecycleServer(t, t.Context(), newPassthroughLifecycleService(cfg, upstream), account)
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = client.CloseNow() }()
+	requirePassthroughUpstreamWrite(t, upstream, 2*time.Second)
+	upstream.Send(string(sseBridgeCompleted("resp_first")))
+	_, err := readPassthroughLifecycleFrame(t, client, 2*time.Second)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_first","input":[{"role":"user","content":"next"}]}`)))
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+	const limit = `{"type":"error","error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`
+	upstream.Send(limit)
+	go func() { _, _, _ = client.Read(ctx) }()
+	select {
+	case err := <-serverErr:
+		var failure *UpstreamFailoverError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, http.StatusTooManyRequests, failure.StatusCode)
+		require.JSONEq(t, limit, string(failure.ResponseBody))
+		payload, currentTurn := OpenAIWSCurrentTurnRetryPayload(err)
+		require.True(t, currentTurn)
+		require.Empty(t, payload)
+		require.Empty(t, upstream.writes)
+	case <-ctx.Done():
+		t.Fatal("relay did not return the later turn failure to the handler")
+	}
+}
+
 func TestPassthroughLifecycle_CyberTerminalEventsMarkBeforeAfterTurn(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

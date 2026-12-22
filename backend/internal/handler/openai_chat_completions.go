@@ -123,6 +123,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		channelMapping = service.ChannelMappingResult{MappedModel: reqModel}
 	}
 	forwardModel := openAIChannelForwardModel(channelMapping, reqModel)
+	c.Set(quotaRoutingModelKey, forwardModel)
 
 	if h.errorPassthroughService != nil {
 		service.BindErrorPassthroughService(c, h.errorPassthroughService)
@@ -222,13 +223,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
 			if len(failedAccountIDs) == 0 {
-				cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel)
-				cls = classifySelectionFailureError(err, cls)
-				cls = customizeCompositeNoAccountResponse(c, apiKey, err, cls)
-				if !cls.ModelNotFound {
-					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-				}
-				h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+				h.handleTextNoAccount(c, apiKey, forwardModel, reqModel, err, streamStarted)
 				return
 			} else {
 				if lastFailoverErr != nil {
@@ -244,12 +239,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			}
 		}
 		if selection == nil || selection.Account == nil {
-			cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel)
-			cls = customizeCompositeNoAccountResponse(c, apiKey, nil, cls)
-			if !cls.ModelNotFound {
-				markOpsRoutingCapacityLimited(c)
-			}
-			h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+			h.handleTextNoAccount(c, apiKey, forwardModel, reqModel, nil, streamStarted)
 			return
 		}
 		account := selection.Account
