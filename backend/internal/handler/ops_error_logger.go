@@ -2093,7 +2093,7 @@ func inferResponsesFailedOpsErrorType(code string) string {
 	switch strings.TrimSpace(code) {
 	case "rate_limit_exceeded":
 		return "rate_limit_error"
-	case "permission_denied", "permission_error", "insufficient_permissions", "cyber_policy", "content_policy":
+	case "permission_denied", "permission_error", "insufficient_permissions", "cyber_policy", "content_policy", weeklyQuotaCode:
 		return "permission_error"
 	case "invalid_request", "context_length_exceeded":
 		return "invalid_request_error"
@@ -2117,7 +2117,7 @@ func inferStreamFailureStatus(_ *gin.Context, parsed parsedOpsError) int {
 		return http.StatusGatewayTimeout
 	case "rate_limit_exceeded":
 		return http.StatusTooManyRequests
-	case "permission_denied", "permission_error", "insufficient_permissions", "cyber_policy", "content_policy":
+	case "permission_denied", "permission_error", "insufficient_permissions", "cyber_policy", "content_policy", weeklyQuotaCode:
 		return http.StatusForbidden
 	case "invalid_request", "context_length_exceeded":
 		return http.StatusBadRequest

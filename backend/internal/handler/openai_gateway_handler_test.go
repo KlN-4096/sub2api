@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2365,6 +2366,17 @@ func (s *openAIWSFailoverHandlerAccountRepoStub) ListSchedulableByGroupIDAndPlat
 
 func (s *openAIWSFailoverHandlerAccountRepoStub) ListSchedulableUngroupedByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
 	return s.ListSchedulableByPlatform(ctx, platform)
+}
+
+func (s *openAIWSFailoverHandlerAccountRepoStub) ListModelAvailabilityCandidates(_ context.Context, _ *int64, platforms []string, _ bool) ([]service.Account, error) {
+	// Diagnosis, unlike scheduling, must include accounts cooling down.
+	var candidates []service.Account
+	for _, account := range s.accounts {
+		if account.IsActive() && account.Schedulable && slices.Contains(platforms, account.Platform) {
+			candidates = append(candidates, account)
+		}
+	}
+	return candidates, nil
 }
 
 func (s *openAIWSFailoverHandlerAccountRepoStub) GetByID(ctx context.Context, id int64) (*service.Account, error) {

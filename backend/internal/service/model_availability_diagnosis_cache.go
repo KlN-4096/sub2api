@@ -108,7 +108,8 @@ func (c *modelAvailabilityDiagnosisCache) get(key modelAvailabilityDiagnosisCach
 	if !ok {
 		return ModelAvailabilityDiagnosis{}, false
 	}
-	if !now.Before(entry.expiresAt) {
+	reset := entry.diagnosis.WeeklyQuotaResetAt
+	if !now.Before(entry.expiresAt) || (!reset.IsZero() && !now.Before(reset)) {
 		delete(c.entries, key)
 		return ModelAvailabilityDiagnosis{}, false
 	}

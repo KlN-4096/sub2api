@@ -28,6 +28,9 @@ type ModelAvailabilityDiagnosis struct {
 	// means no recovery time could be determined, in which case handlers must
 	// omit the Retry-After header rather than guess.
 	RetryAfterSeconds int
+	// WeeklyQuotaResetAt is the earliest confirmed weekly reset, only when
+	// every candidate serving this model is out of Codex weekly quota.
+	WeeklyQuotaResetAt time.Time
 }
 
 // ModelAvailabilityDiagnoser is implemented by gateway services that can

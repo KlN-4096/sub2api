@@ -647,6 +647,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	forwardBody := openAIModelMappedBody(body, channelMapping.Mapped, channelMapping.MappedModel, h.gatewayService.ReplaceModelInBody)
 	seedOpenAIForwardImageIntentHint(c, channelMapping.Mapped, imageIntent)
 	forwardModel := openAIChannelForwardModel(channelMapping, reqModel)
+	if !legacyCompact {
+		c.Set(quotaRoutingModelKey, forwardModel)
+	}
 	c.Request = c.Request.WithContext(service.WithOpenAIForwardModel(
 		c.Request.Context(),
 		forwardModel,
@@ -871,13 +874,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						return
 					}
 				}
-				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel, requestPlatform)
-				cls = classifySelectionFailureError(err, cls)
-				cls = customizeCompositeNoAccountResponse(c, apiKey, err, cls)
-				if !cls.ModelNotFound {
-					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-				}
-				h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+				h.handleTextNoAccount(c, apiKey, forwardModel, reqModel, err, streamStarted)
 				return
 			}
 			if lastFailoverErr != nil {
@@ -892,12 +889,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			return
 		}
 		if selection == nil || selection.Account == nil {
-			cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel, requestPlatform)
-			cls = customizeCompositeNoAccountResponse(c, apiKey, nil, cls)
-			if !cls.ModelNotFound {
-				markOpsRoutingCapacityLimited(c)
-			}
-			h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+			h.handleTextNoAccount(c, apiKey, forwardModel, reqModel, nil, streamStarted)
 			return
 		}
 		if previousResponseID != "" && selection != nil && selection.Account != nil {
@@ -1683,6 +1675,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		if effectiveMappedModel != "" {
 			currentRoutingModel = effectiveMappedModel
 		}
+		c.Set(quotaRoutingModelKey, currentRoutingModel)
 		selectionCtx, selectable := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials)
 		if !selectable {
 			respondCompositePoolAttemptPolicyFailure(c, lastPolicyFailure, func(cc *gin.Context, status int, code, message string) {
@@ -1715,16 +1708,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
 			if len(failedAccountIDs) == 0 {
-				if err != nil {
-					cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, currentRoutingModel, reqModel)
-					cls = classifySelectionFailureError(err, cls)
-					cls = customizeCompositeNoAccountResponse(c, apiKey, err, cls)
-					if !cls.ModelNotFound {
-						markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-					}
-					h.anthropicStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
-					return
-				}
+				h.handleTextNoAccount(c, apiKey, currentRoutingModel, reqModel, err, streamStarted)
+				return
 			} else {
 				if lastFailoverErr != nil {
 					h.handleAnthropicFailoverExhausted(c, lastFailoverErr, streamStarted)
@@ -1739,12 +1724,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}
 		}
 		if selection == nil || selection.Account == nil {
-			cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, currentRoutingModel, reqModel)
-			cls = customizeCompositeNoAccountResponse(c, apiKey, nil, cls)
-			if !cls.ModelNotFound {
-				markOpsRoutingCapacityLimited(c)
-			}
-			h.anthropicStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+			h.handleTextNoAccount(c, apiKey, currentRoutingModel, reqModel, nil, streamStarted)
 			return
 		}
 		account := selection.Account
@@ -2117,6 +2097,9 @@ func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, 
 		}
 		service.SetOpsUpstreamError(c, status, failoverErr.ClientMessage, "")
 		h.anthropicStreamingAwareError(c, status, "api_error", failoverErr.ClientMessage, streamStarted)
+		return
+	}
+	if h.writeExhaustedWeeklyQuota(c, failoverErr, streamStarted) {
 		return
 	}
 	status, errType, errMsg := h.mapUpstreamError(failoverErr.StatusCode)
@@ -3422,6 +3405,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		channelMappingWS = service.ChannelMappingResult{MappedModel: wsRouteModel}
 	}
 	wsForwardModel := openAIChannelForwardModel(channelMappingWS, wsRouteModel)
+	c.Set(quotaRoutingModelKey, wsForwardModel)
 	ctx, stopSlotRenewal := service.WithRenewableConcurrencySlots(ctx)
 	defer stopSlotRenewal()
 	c.Request = c.Request.WithContext(ctx)
@@ -3600,7 +3584,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		releaseAccountSlot()
 		ctx = h.gatewayService.PrepareGatewayPoolAccountRotation(ctx, apiKey.GroupID, account, failoverErr, c)
 		if !failoverErr.ShouldRetryNextAccount() {
-			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+			h.closeWSAfterFailover(c, wsConn, failoverErr)
 			return false
 		}
 		if ctx.Err() != nil {
@@ -3610,12 +3594,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		failedAccountIDs[account.ID] = struct{}{}
 		lastFailoverErr = failoverErr
 		if switchCount >= maxAccountSwitches {
-			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+			h.closeWSAfterFailover(c, wsConn, failoverErr)
 			return false
 		}
 		switchCount++
 		if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
-			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+			h.closeWSAfterFailover(c, wsConn, failoverErr)
 			return false
 		}
 		wsSwitchFields := appendUpstreamRetryAfterField([]zap.Field{
@@ -3687,14 +3671,14 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
-			if lastFailoverErr != nil {
-				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
-			} else {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
-			}
-			return
 		}
-		if selection == nil || selection.Account == nil {
+		if err != nil || selection == nil || selection.Account == nil {
+			if (err == nil || errors.Is(err, service.ErrNoAvailableAccounts)) && (lastFailoverErr == nil || isWeeklyQuotaCandidate(lastFailoverErr)) {
+				if reset := h.confirmedWeeklyReset(wsSelectionCtx, apiKey, wsForwardModel); reset.After(time.Now()) {
+					closeOpenAIWeeklyQuota(c, wsConn, reset)
+					return
+				}
+			}
 			if lastFailoverErr != nil {
 				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 			} else {
@@ -3959,6 +3943,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					return "", newOpenAIWSUnsupportedModelSwitchError(mapping.MappedModel)
 				}
 				turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: turn, mapping: mapping})
+				c.Set(quotaRoutingModelKey, openAIChannelForwardModel(mapping, routeModel))
 				return mapping.MappedModel, nil
 			},
 			BeforeTurn: func(turn int) error {
@@ -4186,7 +4171,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				retryPayload, retryCurrentTurn := service.OpenAIWSCurrentTurnRetryPayload(err)
 				nextAttemptMessage, retrySafe := openAIWSNextAttemptMessage(wsAttemptMessage, retryPayload, retryCurrentTurn)
 				if !retrySafe {
-					closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+					h.closeWSAfterFailover(c, wsConn, failoverErr)
 					return
 				}
 				wsAttemptMessage = nextAttemptMessage
@@ -4651,6 +4636,9 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 
 	// 先检查透传规则
 	if h.applyOpenAIFailoverPassthroughRule(c, statusCode, responseBody, streamStarted) {
+		return
+	}
+	if h.writeExhaustedWeeklyQuota(c, failoverErr, streamStarted) {
 		return
 	}
 

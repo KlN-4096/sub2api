@@ -1467,6 +1467,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					truncateOpenAIWSLogValue(errMsgRaw, openAIWSLogValueMaxLen),
 				)
 				if completedTurns.Load() > 0 {
+					if account.IsOpenAIOAuthLike() && (errTypeRaw == "usage_limit_reached" || errCodeRaw == "usage_limit_reached") {
+						// Let the handler check the other candidates before choosing
+						// the close status. A later delta cannot migrate or be replayed.
+						return newOpenAIWSCurrentTurnFailoverError(&UpstreamFailoverError{
+							StatusCode: http.StatusTooManyRequests, ResponseBody: payload, NextAccountAction: NextAccountStop,
+						}, nil)
+					}
 					return NewOpenAIWSClientCloseError(
 						coderws.StatusTryAgainLater,
 						"upstream rate limit exceeded; please reconnect",

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -23,6 +24,9 @@ import (
 //     model). Returning 503 here misleads operators and trips reverse-proxy
 //     health checks; 404 lets the client surface the real problem.
 //
+//   - 403 quota_exhausted — all supporting Codex accounts have a confirmed
+//     exhausted weekly window. Do not advertise a short retry for this case.
+//
 //   - 503 api_error — accounts that could serve the model exist but are
 //     temporarily exhausted (rate limit, quota auto-pause, runtime block) OR
 //     the group has no accounts at all. Both stay on 503 because retrying
@@ -36,7 +40,8 @@ type noAccountErrorClassification struct {
 	// RetryAfterSeconds carries the earliest recovery time the gateway could
 	// determine for a temporary availability failure. Zero means unknown; no
 	// Retry-After header is emitted in that case.
-	RetryAfterSeconds int
+	RetryAfterSeconds  int
+	WeeklyQuotaResetAt time.Time
 }
 
 func customizeCompositeNoAccountResponse(c *gin.Context, apiKey *service.APIKey, selectionErr error, classification noAccountErrorClassification) noAccountErrorClassification {
@@ -106,8 +111,8 @@ func classifySelectionFailureError(err error, fallback noAccountErrorClassificat
 	}
 }
 
-// classifyNoAccountError decides between 404 model_not_found and 503
-// api_error for "no available accounts" failures.
+// classifyNoAccountError distinguishes missing models, confirmed weekly
+// exhaustion and recoverable failures on the no-available-account path.
 //
 // The classifier intentionally does not consume the original error: the
 // selection layer never tells us *why* the pool came up empty (rate-limited
@@ -167,6 +172,9 @@ func classifyNoAccountError(
 		}
 	}
 	fallback.RetryAfterSeconds = result.RetryAfterSeconds
+	if platform == service.PlatformOpenAI && result.HasModelSupport {
+		fallback.WeeklyQuotaResetAt = result.WeeklyQuotaResetAt
+	}
 	return fallback
 }
 

@@ -314,3 +314,68 @@ func TestDiagnoseModelAvailability_RetryAfterHint(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIWeeklyQuotaRequiresAllSupportingAccounts(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	group := int64(55)
+	now := time.Now().UTC().Truncate(time.Second)
+	early, late := now.Add(48*time.Hour), now.Add(96*time.Hour)
+	candidate := func(id int64, reset time.Time) Account {
+		acc := retryAfterTestAccount(id, PlatformOpenAI, group, 0)
+		acc.Type = AccountTypeOAuth
+		acc.Credentials = map[string]any{"model_mapping": map[string]any{model: model}}
+		acc.Extra = map[string]any{
+			"codex_7d_used_percent": 100.0, "codex_7d_window_minutes": 10080.0,
+			"codex_7d_reset_at": reset.Format(time.RFC3339),
+		}
+		acc.RateLimitResetAt = &reset
+		return acc
+	}
+	diagnose := func(accounts ...Account) ModelAvailabilityDiagnosis {
+		repo := &mockAccountRepoForPlatform{accounts: accounts}
+		svc := &OpenAIGatewayService{accountRepo: repo, cfg: testConfig()}
+		return svc.DiagnoseModelAvailabilityForPlatform(context.Background(), &group, model, PlatformOpenAI)
+	}
+	require.Equal(t, early, diagnose(candidate(1, late), candidate(2, early)).WeeklyQuotaResetAt)
+	unrelated := retryAfterTestAccount(3, PlatformOpenAI, group, 0)
+	require.Equal(t, early, diagnose(unrelated, candidate(2, early)).WeeklyQuotaResetAt)
+	relative := candidate(1, early)
+	delete(relative.Extra, "codex_7d_reset_at")
+	relative.Extra["codex_usage_updated_at"] = now.Format(time.RFC3339)
+	relative.Extra["codex_7d_reset_after_seconds"] = int(early.Sub(now).Seconds())
+	require.Equal(t, early, diagnose(relative).WeeklyQuotaResetAt)
+	require.True(t, diagnose().WeeklyQuotaResetAt.IsZero())
+	for name, change := range map[string]func(*Account){
+		"ready":            func(a *Account) { a.RateLimitResetAt = nil; a.Extra = nil },
+		"only_percent":     func(a *Account) { a.RateLimitResetAt = nil },
+		"not_exhausted":    func(a *Account) { a.Extra["codex_7d_used_percent"] = 99.99 },
+		"other_window":     func(a *Account) { a.Extra["codex_7d_window_minutes"] = 1440 },
+		"invalid_window":   func(a *Account) { a.Extra["codex_7d_window_minutes"] = "unknown" },
+		"missing_window":   func(a *Account) { delete(a.Extra, "codex_7d_window_minutes") },
+		"unknown_reset":    func(a *Account) { delete(a.Extra, "codex_7d_reset_at") },
+		"expired":          func(a *Account) { a.Extra["codex_7d_reset_at"] = now.Format(time.RFC3339) },
+		"5h":               func(a *Account) { a.Extra = map[string]any{"codex_5h_used_percent": 100} },
+		"cooldown_differs": func(a *Account) { a.RateLimitResetAt = &late },
+		"api_key":          func(a *Account) { a.Type = AccountTypeAPIKey },
+		"credit_reset":     func(a *Account) { a.Extra[OpenAIAutoResetCreditEnabledExtraKey] = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			peer := candidate(2, early)
+			change(&peer)
+			diag := diagnose(candidate(1, late), peer)
+			require.True(t, diag.HasModelSupport)
+			require.True(t, diag.WeeklyQuotaResetAt.IsZero())
+		})
+	}
+}
+
+func TestOpenAIWeeklyQuotaCacheExpiresAtReset(t *testing.T) {
+	var cache modelAvailabilityDiagnosisCache
+	key := modelAvailabilityDiagnosisCacheKey{groupID: 55, model: "gpt-6.3-astra", platform: PlatformOpenAI}
+	now := time.Now()
+	cache.set(key, ModelAvailabilityDiagnosis{WeeklyQuotaResetAt: now.Add(time.Second)}, now)
+	_, ok := cache.get(key, now)
+	require.True(t, ok)
+	_, ok = cache.get(key, now.Add(time.Second))
+	require.False(t, ok)
+}
