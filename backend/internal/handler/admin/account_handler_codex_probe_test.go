@@ -73,8 +73,8 @@ func (u *codexProbeOfflineUpstream) Do(*http.Request, string, int64, int) (*http
 	}
 	return &http.Response{
 		StatusCode: http.StatusOK,
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
-		Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n")),
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(`data: {"type":"response.completed","response":{"output_text":"hello"}}` + "\n\n")),
 	}, nil
 }
 
