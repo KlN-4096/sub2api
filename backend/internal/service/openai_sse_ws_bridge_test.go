@@ -456,6 +456,150 @@ func TestSSEWSBridgePiToolReplay(t *testing.T) {
 	}
 }
 
+func TestSSEWSBridgeCodexOutputMetadataReplay(t *testing.T) {
+	const (
+		reasoning = `{"type":"reasoning","encrypted_content":"cipher","summary":[]}`
+		withID    = `{"id":"rs_a","type":"reasoning","encrypted_content":"cipher","summary":[]}`
+		message   = `{"type":"message","id":"msg_a","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"checking","annotations":[]}]}`
+		call      = `{"type":"custom_tool_call","id":"ctc_item","name":"lookup","input":"a  b","call_id":"call_a"}`
+		result    = `{"type":"custom_tool_call_output","call_id":"call_a","output":"matched"}`
+		turn      = `"turn_id":"` + convTestTurn + `"`
+		otherTurn = `"turn_id":"00000000-0000-4000-8000-000000000001"`
+	)
+	c, _ := sseBridgeContext()
+	account := wireProfileTestAccount(false)
+	build := func(prev *openAISSEWSCursor, items ...string) openAISSEWSFrame {
+		t.Helper()
+		body := sseBridgeBody(append([]string{sseBridgeFirst}, items...)...)
+		payload, err := openAISSEWSRequest(body)
+		require.NoError(t, err)
+		payload["client_metadata"] = map[string]any{"turn_id": convTestTurn}
+		frame, err := makeOpenAISSEWSFrame(c, account, payload, []byte(parseRawJSONView(body).Get("input").Raw), "", prev)
+		require.NoError(t, err)
+		return frame
+	}
+	decorate := func(item, extra string) string {
+		return strings.TrimSuffix(item, "}") + `,"metadata":{` + turn + `},"internal_chat_message_metadata_passthrough":{` + turn + extra + `}}`
+	}
+	out := []string{
+		decorate(strings.TrimSuffix(withID, "}")+`,"content":[]}`, ""),
+		decorate(message, `,"create_time":123.5,"content_token_count":2`),
+		decorate(call, `,"create_time":124.5`),
+	}
+	complete := func(items ...string) *openAISSEWSCursor {
+		t.Helper()
+		first := build(nil)
+		for i, item := range items {
+			first.next.observeOutput("response.output_item.done", []byte(fmt.Sprintf(`{"output_index":%d,"item":%s}`, i, item)))
+		}
+		first.next.observeOutput("response.completed", []byte(`{"response":{"id":"resp_codex","status":"completed","output":[]}}`))
+		return &first.next
+	}
+	for name, prev := range map[string]*openAISSEWSCursor{
+		"server_metadata":  complete(out...),
+		"without_metadata": complete(withID, message, call),
+	} {
+		for _, replay := range []string{withID, reasoning} {
+			t.Run(name+"/reasoning_id="+gjson.Get(replay, "id").Str, func(t *testing.T) {
+				second := build(prev, replay, message, call, result)
+				require.Equal(t, "delta", second.reason)
+				require.Equal(t, "resp_codex", gjson.GetBytes(second.data, "previous_response_id").Str)
+				require.JSONEq(t, "["+result+"]", gjson.GetBytes(second.data, "input").Raw)
+				require.Equal(t, len(build(nil, replay, message, call, result).data), second.fullBytes)
+			})
+		}
+	}
+	for name, changed := range map[string]string{
+		"other_turn":      strings.ReplaceAll(out[2], turn, otherTurn),
+		"disagree":        strings.Replace(out[2], turn, otherTurn, 1),
+		"extra_metadata":  strings.Replace(out[2], turn, turn+`,"custom":"value"`, 1),
+		"unknown_field":   decorate(call, `,"custom":{"x":1}`),
+		"duplicate_field": decorate(call, `,`+turn),
+		"wrong_type":      decorate(call, `,"create_time":"124.5"`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			second := build(complete(out[0], out[1], changed), withID, message, call, result)
+			require.False(t, gjson.GetBytes(second.data, "previous_response_id").Exists())
+			require.Equal(t, int64(5), gjson.GetBytes(second.data, "input.#").Int())
+		})
+	}
+	for name, replay := range map[string][]string{
+		"wrong_reasoning": {strings.Replace(withID, "rs_a", "rs_b", 1), message, call},
+		"wrong_message":   {reasoning, strings.Replace(message, "msg_a", "msg_b", 1), call},
+		"missing_tool_id": {reasoning, message, strings.Replace(call, `"id":"ctc_item",`, "", 1)},
+		"changed_input":   {reasoning, message, strings.Replace(call, "a  b", "a b", 1)},
+		"client_metadata": {reasoning, message, strings.Replace(call, `"id"`, `"metadata":{`+turn+`},"id"`, 1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			full := build(complete(out...), append(replay, result)...)
+			require.False(t, gjson.GetBytes(full.data, "previous_response_id").Exists())
+			require.JSONEq(t, "["+sseBridgeFirst+","+strings.Join(replay, ",")+","+result+"]", gjson.GetBytes(full.data, "input").Raw)
+		})
+	}
+	t.Run("no_encrypted_reasoning", func(t *testing.T) {
+		prev := complete(`{"type":"reasoning","id":"rs_a","summary":[]}`, message, call)
+		second := build(prev, `{"type":"reasoning","summary":[]}`, message, call, result)
+		require.Equal(t, "output_id_changed", second.reason)
+	})
+	t.Run("no_oauth_turn_binding", func(t *testing.T) {
+		body := sseBridgeBody(sseBridgeFirst)
+		payload, err := openAISSEWSRequest(body)
+		require.NoError(t, err)
+		payload["client_metadata"] = map[string]any{"turn_id": convTestTurn}
+		keyAccount := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+		first, err := makeOpenAISSEWSFrame(c, keyAccount, payload, []byte(parseRawJSONView(body).Get("input").Raw), "", nil)
+		require.NoError(t, err)
+		require.Zero(t, first.next.turnHash)
+		first.next.observeOutput("response.completed", []byte(`{"response":{"id":"resp_no_turn","output":[`+out[2]+`]}}`))
+		require.Equal(t, "output_changed", build(&first.next, call, result).reason)
+	})
+	t.Run("conflicting_final_ids", func(t *testing.T) {
+		first := build(nil)
+		first.next.observeOutput("response.output_item.done", []byte(`{"output_index":0,"item":`+reasoning+`}`))
+		first.next.observeOutput("response.output_item.done", []byte(`{"output_index":1,"item":`+call+`}`))
+		first.next.observeOutput("response.completed", []byte(`{"response":{"id":"resp_bad","output":[`+withID+`,`+call+`]}}`))
+		require.Empty(t, first.next.responseID)
+	})
+}
+
+func TestSSEWSBridgeOAuthTurnMetadataOnWire(t *testing.T) {
+	const (
+		call   = `{"type":"custom_tool_call","id":"ctc_item","call_id":"call_a","name":"lookup","input":"query","status":"completed"}`
+		result = `{"type":"custom_tool_call_output","call_id":"call_a","output":"ok"}`
+	)
+	for _, passthrough := range []bool{false, true} {
+		t.Run(fmt.Sprintf("passthrough=%t", passthrough), func(t *testing.T) {
+			svc, _ := newSSEBridgeTestService(t, "")
+			account := wireProfileTestAccount(true)
+			account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSModeWSBridge
+			account.Extra["openai_passthrough"] = passthrough
+			// The upstream echoes the scoped wire ID, not the client's ID.
+			wireTurn := func(raw string) string { return scopeCodexAccountIdentityValue(account, 77, "turn", raw) }
+			metadata := fmt.Sprintf(`,"metadata":{"turn_id":%[1]q},"internal_chat_message_metadata_passthrough":{"turn_id":%[1]q,"create_time":123.5}`, wireTurn(convTestTurn))
+			conn := &openAIWSCaptureConn{events: [][]byte{
+				[]byte(`{"type":"response.completed","response":{"id":"resp_first","status":"completed","output":[` + strings.TrimSuffix(call, "}") + metadata + `}],"usage":{"input_tokens":5,"output_tokens":2}}}`),
+				sseBridgeCompleted("resp_second"),
+			}}
+			svc.openaiWSPool.setClientDialerForTest(&openAIWSCaptureDialer{conn: conn})
+			for i, body := range [][]byte{sseBridgeBody(sseBridgeFirst), sseBridgeBody(sseBridgeFirst, call, result)} {
+				turn := []string{convTestTurn, "00000000-0000-4000-8000-000000000001"}[i]
+				body, err := sjson.SetBytes(body, "client_metadata.turn_id", turn)
+				require.NoError(t, err)
+				c := newConvTestContext(t, body)
+				c.Request.Header.Set(openAIWSTurnMetadataHeader, strings.ReplaceAll(convTestTurnMetadata(), convTestTurn, turn))
+				SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+				r, err := svc.Forward(context.Background(), c, account, body)
+				require.NoError(t, err)
+				require.Equal(t, RequestTypeWSV2, r.UpstreamRequestType)
+				require.Len(t, conn.rawWrites, i+1)
+				require.Equal(t, wireTurn(turn), gjson.GetBytes(conn.rawWrites[i], "client_metadata.turn_id").Str)
+			}
+			require.Equal(t, "resp_first", conn.writes[1]["previous_response_id"])
+			require.JSONEq(t, "["+result+"]", gjson.GetBytes(conn.rawWrites[1], "input").Raw)
+		})
+	}
+}
+
 func TestSSEWSBridgeNormalizedReplayRequiresExactToolIdentity(t *testing.T) {
 	const reasoning = `{"type":"reasoning","id":"rs_a","encrypted_content":"cipher","summary":[]}`
 	const call = `{"id":"fc_item","type":"function_call","call_id":"call_a","name":"lookup","arguments":"{\"n\": 9007199254740993, \"s\": \"x y\"}"}`
