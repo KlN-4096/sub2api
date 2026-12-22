@@ -24,7 +24,7 @@ func validateScopedOpenAIOptions(raw json.RawMessage) error {
 				return invalid
 			}
 		case "openai_oauth_responses_websockets_v2_mode":
-			if json.Unmarshal(value, &text) != nil || !slices.Contains([]string{"off", "shared", "dedicated", "ctx_pool", "passthrough", "http_bridge"}, text) {
+			if json.Unmarshal(value, &text) != nil || !slices.Contains([]string{"off", "shared", "dedicated", "ctx_pool", "passthrough", "http_bridge", OpenAIWSModeWSBridge}, text) {
 				return invalid
 			}
 

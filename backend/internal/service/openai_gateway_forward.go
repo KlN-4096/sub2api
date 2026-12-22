@@ -102,7 +102,7 @@ func (s *OpenAIGatewayService) Forward(
 	restrictionResult := s.detectCodexClientRestriction(c, account, body)
 	apiKeyID := getAPIKeyIDFromContext(c)
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
-	// 仅允许 WS 入站请求走 WS 上游，避免出现 HTTP -> WS 协议混用。
+	// ws_bridge 仍按 HTTP 入站做协议适配、策略和计费，定稿后才切换上游。
 	wsDecision = resolveOpenAIWSDecisionByClientTransport(wsDecision, GetOpenAIClientTransport(c))
 	wsDecision = resolveOpenAIWSDecisionByGatewayPool(wsDecision, account)
 	// 执行作用域必须取自客户端原始身份：后面的账号 namespace 改写与指纹收敛会改掉
@@ -1173,6 +1173,20 @@ func (s *OpenAIGatewayService) Forward(
 	reasoningEffort := extractOpenAIReasoningEffortFromView(requestView, upstreamModel, billingModel, originalModel)
 	// 国产模型默认 effort 补充：此处 reqModel 已被 mapping 重写为 billingModel。
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, reqModel)
+	if sseBridge := s.newOpenAISSEWSBridge(c, account, canonicalImageIntentBody, reqStream); sseBridge != nil {
+		reqBody = nil
+		syncOpenAIResponsesInstructionsEchoRaw(c, requestView.HasInstructions, requestView.InstructionsRaw)
+		res, bridgeErr := s.forwardOpenAISSEWS(ctx, c, account, sseBridge, body, token, originalModel, upstreamModel, reasoningEffort, startTime)
+		if res != nil || bridgeErr != nil {
+			if res != nil {
+				res.BillingModel = billingModel
+				if res.ImageCount > 0 {
+					res.BillingModel, res.ImageSize, res.ImageInputSize = imageBillingModel, imageSizeTier, imageInputSize
+				}
+			}
+			return res, bridgeErr
+		}
+	}
 	reasoningEffortValue := ""
 	if reasoningEffort != nil {
 		reasoningEffortValue = *reasoningEffort

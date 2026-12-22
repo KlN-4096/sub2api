@@ -373,6 +373,17 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	if c != nil {
 		c.Set("openai_passthrough", true)
 	}
+	if sseBridge := s.newOpenAISSEWSBridge(c, account, canonicalImageIntentBody, reqStream); sseBridge != nil {
+		SetOpsUpstreamModel(c, policyModel)
+		syncOpenAIResponsesInstructionsEcho(c, body)
+		res, bridgeErr := s.forwardOpenAISSEWS(ctx, c, account, sseBridge, body, token, reqModel, policyModel, reasoningEffort, startTime)
+		if res != nil || bridgeErr != nil {
+			if res != nil && res.ImageCount > 0 {
+				res.BillingModel, res.ImageSize, res.ImageInputSize = imageBillingModel, imageSizeTier, imageInputSize
+			}
+			return res, bridgeErr
+		}
+	}
 
 	agentTaskRecoveryTried := false
 	compactModelFallbackRetried := false
@@ -2778,6 +2789,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	}
 	ensureResponseFailedTerminal()
 	if err := documentScanner.Err(); err != nil {
+		if errors.Is(err, errOpenAISSEWSLostCursor) {
+			return nil, err
+		}
 		if (sawDone || sawTerminalEvent) && !sawFailedEvent {
 			s.clearOpenAIProxyStreamDisconnect(account)
 			return resultWithUsage(), nil
