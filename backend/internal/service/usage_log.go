@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -107,6 +108,34 @@ func RequestTypeFromLegacy(stream bool, openAIWSMode bool) RequestType {
 	return RequestTypeSync
 }
 
+// A policy outcome (cyber, probe, discarded attempt) is not a transport.
+func (t RequestType) UpstreamTransport() RequestType {
+	switch t {
+	case RequestTypeSync, RequestTypeStream, RequestTypeWSV2, RequestTypeLive:
+		return t
+	default:
+		return RequestTypeUnknown
+	}
+}
+
+// Use the actual final response, not the account mode or client stream flag.
+// Bridges and buffered Responses parsers know the protocol even when the
+// Content-Type was missing, misleading or synthesized for the client.
+func upstreamUsageRequestType(observed RequestType, headers http.Header) RequestType {
+	if t := observed.UpstreamTransport(); t != RequestTypeUnknown {
+		return t
+	}
+	media, _, _ := strings.Cut(headers.Get("Content-Type"), ";")
+	switch strings.ToLower(strings.TrimSpace(media)) {
+	case "text/event-stream", "application/x-ndjson", "application/vnd.amazon.eventstream":
+		return RequestTypeStream
+	case "application/json", "application/problem+json":
+		return RequestTypeSync
+	default:
+		return RequestTypeUnknown
+	}
+}
+
 func ApplyLegacyRequestFields(requestType RequestType, fallbackStream bool, fallbackOpenAIWSMode bool) (stream bool, openAIWSMode bool) {
 	switch requestType.Normalize() {
 	case RequestTypeSync:
@@ -194,15 +223,16 @@ type UsageLog struct {
 	// AccountStatsCost 账号统计定价预计算费用（nil = 使用默认公式 total_cost × account_rate_multiplier）
 	AccountStatsCost *float64
 
-	BillingType        int8
-	RequestType        RequestType
-	Stream             bool
-	OpenAIWSMode       bool
-	NativeCompactionV2 bool
-	DurationMs         *int
-	FirstTokenMs       *int
-	UserAgent          *string
-	IPAddress          *string
+	BillingType         int8
+	RequestType         RequestType
+	UpstreamRequestType RequestType // Independent of ingress; unknown persists as SQL NULL.
+	Stream              bool
+	OpenAIWSMode        bool
+	NativeCompactionV2  bool
+	DurationMs          *int
+	FirstTokenMs        *int
+	UserAgent           *string
+	IPAddress           *string
 	// FirstAnswerMs / ReasoningTokens 保留用于首答与推理诊断，不参与平均输出 TPS（openai_usage_answer.go）。
 	FirstAnswerMs   *int
 	ReasoningTokens *int

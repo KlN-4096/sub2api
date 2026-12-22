@@ -45,6 +45,7 @@ type openaiStreamingResult struct {
 
 type openaiNonStreamingResult struct {
 	*OpenAIUsage
+	upstreamType     RequestType
 	usage            *OpenAIUsage
 	responseID       string
 	imageCount       int
@@ -2033,6 +2034,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 
 	return &openaiNonStreamingResult{
 		OpenAIUsage:      usage,
+		upstreamType:     RequestTypeSync,
 		usage:            usage,
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(body),
@@ -2156,6 +2158,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 
 	return &openaiNonStreamingResult{
 		OpenAIUsage:      usage,
+		upstreamType:     RequestTypeStream,
 		usage:            usage,
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:       countOpenAIImageOutputsFromSSEBody(bodyText),

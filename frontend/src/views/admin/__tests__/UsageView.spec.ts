@@ -40,6 +40,11 @@ const messages: Record<string, string> = {
 	'usage.sentUpstreamModel': 'Sent upstream model',
 	'usage.upstreamResponseModel': 'Upstream response model',
 	'usage.upstreamModelMismatch': 'Upstream model mismatch',
+	'usage.inboundType': 'Inbound Type',
+	'usage.upstreamType': 'Outbound Type',
+	'usage.sync': 'Sync',
+	'usage.stream': 'Stream',
+	'usage.ws': 'WS',
 	'common.yes': 'Yes',
 	'common.no': 'No',
 }
@@ -523,6 +528,10 @@ describe('admin UsageView request ID column visibility', () => {
     await wrapper.vm.$nextTick()
 
     const usageTable = wrapper.findComponent(UsageTableStub)
+    expect(usageTable.props('columns')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: 'stream', label: 'Inbound Type' }),
+      expect.objectContaining({ key: 'upstream_request_type', label: 'Outbound Type' }),
+    ]))
     expect(usageTable.props('columns')).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ key: 'request_id' })]),
     )
@@ -807,6 +816,7 @@ describe('admin UsageView Excel export', () => {
 				upstream_response_model: 'gpt-5.4',
 				upstream_model_mismatch: true,
 				request_type: 'sync',
+				upstream_request_type: 'stream',
 				input_tokens: 1,
 				output_tokens: 1,
 				cache_read_tokens: 0,
@@ -855,6 +865,9 @@ describe('admin UsageView Excel export', () => {
 			'Upstream model mismatch',
 		])
 		const row = sheetAddAoa.mock.calls[0][1][0]
+		expect(headers.slice(14, 16)).toEqual(['Inbound Type', 'Outbound Type'])
+		expect(row.slice(14, 16)).toEqual(['Sync', 'Stream'])
+		expect(row).toHaveLength(headers.length)
 		expect(row.slice(1, 3)).toEqual(['alice@test.com', 'Alice'])
 		expect(row.slice(5, 9)).toEqual(['gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4', 'Yes'])
 		expect(saveAs).toHaveBeenCalledTimes(1)
@@ -863,7 +876,7 @@ describe('admin UsageView Excel export', () => {
 	it('exports numeric cost components for image and text-only requests', async () => {
 		exportList.mockResolvedValueOnce({
 			items: [
-				{ input_cost: 0.001, image_input_cost: 0.020, image_output_cost: 0.120, total_cost: 0.141 },
+				{ request_type: 'stream', upstream_request_type: 'ws_v2', input_cost: 0.001, image_input_cost: 0.020, image_output_cost: 0.120, total_cost: 0.141 },
 				{ output_cost: 0.003, cache_read_cost: 0.002, cache_creation_cost: 0.004, total_cost: 0.009 },
 			],
 			total: 2,
@@ -873,6 +886,7 @@ describe('admin UsageView Excel export', () => {
 
 		const headers = aoaToSheet.mock.calls[0][0][0]
 		const rows = sheetAddAoa.mock.calls[0][1]
+		expect(rows.map(row => row[headers.indexOf('Outbound Type')])).toEqual(['WS', '—'])
 		const costColumns = [
 			'admin.usage.inputCost', 'admin.usage.outputCost', 'usage.imageInputCost',
 			'usage.imageOutputCost', 'admin.usage.cacheReadCost', 'admin.usage.cacheCreationCost',

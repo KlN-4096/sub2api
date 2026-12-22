@@ -851,6 +851,7 @@ func TestOpenAIGatewayService_OAuthPassthrough_CompactUsesJSONAndKeepsNonStreami
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.False(t, result.Stream)
+	require.Equal(t, RequestTypeSync, result.UpstreamRequestType)
 
 	require.False(t, gjson.GetBytes(upstream.lastBody, "store").Exists())
 	require.False(t, gjson.GetBytes(upstream.lastBody, "stream").Exists())

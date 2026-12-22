@@ -470,6 +470,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			ReasoningEffort:               extractOpenAIReasoningEffort(reqBody, mappedModel, originalModel),
 			Stream:                        reqStream,
 			OpenAIWSMode:                  true,
+			UpstreamRequestType:           RequestTypeWSV2,
 			UpstreamTerminalEvent:         upstreamTerminalEvent,
 			ResponseHeaders:               lease.HandshakeHeaders(),
 			Duration:                      time.Since(startTime),

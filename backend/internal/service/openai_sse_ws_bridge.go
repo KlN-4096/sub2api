@@ -348,6 +348,7 @@ func (s *OpenAIGatewayService) consumeOpenAISSEWS(ctx context.Context, c *gin.Co
 	}
 	result := &OpenAIForwardResult{
 		RequestID: stream.responseID, ResponseID: stream.responseID, Model: originalModel, UpstreamModel: mappedModel,
+		UpstreamRequestType:           RequestTypeWSV2,
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
 		UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),

@@ -1104,6 +1104,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughModeR
 	case result := <-resultCh:
 		require.Equal(t, "resp_passthrough_turn_1", result.RequestID)
 		require.True(t, result.OpenAIWSMode)
+		require.Equal(t, RequestTypeWSV2, result.UpstreamRequestType)
 		require.Equal(t, 2, result.Usage.InputTokens)
 		require.Equal(t, 3, result.Usage.OutputTokens)
 		require.NotNil(t, result.ServiceTier)
@@ -1533,6 +1534,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_HTTPBridgeModeRe
 	case result := <-resultCh:
 		require.Equal(t, "resp_http_bridge_1", result.RequestID)
 		require.True(t, result.OpenAIWSMode)
+		require.Equal(t, RequestTypeStream, result.UpstreamRequestType)
 		require.Equal(t, 2, result.Usage.InputTokens)
 		require.Equal(t, 1, result.Usage.OutputTokens)
 		require.Equal(t, 1, result.Usage.CacheReadInputTokens)

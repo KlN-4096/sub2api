@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -175,11 +176,12 @@ func TestGatewayServiceRecordUsage_PreservesRequestedAndUpstreamModels(t *testin
 
 	err := svc.RecordUsage(context.Background(), &RecordUsageInput{
 		Result: &ForwardResult{
-			RequestID:     "gateway_models_split",
-			Usage:         ClaudeUsage{InputTokens: 10, OutputTokens: 6},
-			Model:         "claude-sonnet-4",
-			UpstreamModel: mappedModel,
-			Duration:      time.Second,
+			RequestID:       "gateway_models_split",
+			UpstreamHeaders: http.Header{"Content-Type": {"text/event-stream; charset=utf-8"}},
+			Usage:           ClaudeUsage{InputTokens: 10, OutputTokens: 6},
+			Model:           "claude-sonnet-4",
+			UpstreamModel:   mappedModel,
+			Duration:        time.Second,
 		},
 		APIKey:  &APIKey{ID: 501, Quota: 100},
 		User:    &User{ID: 601},
@@ -190,6 +192,8 @@ func TestGatewayServiceRecordUsage_PreservesRequestedAndUpstreamModels(t *testin
 	require.NotNil(t, usageRepo.lastLog)
 	require.Equal(t, "claude-sonnet-4", usageRepo.lastLog.Model)
 	require.Equal(t, "claude-sonnet-4", usageRepo.lastLog.RequestedModel)
+	require.Equal(t, RequestTypeSync, usageRepo.lastLog.EffectiveRequestType())
+	require.Equal(t, RequestTypeStream, usageRepo.lastLog.UpstreamRequestType)
 	require.NotNil(t, usageRepo.lastLog.UpstreamModel)
 	require.Equal(t, mappedModel, *usageRepo.lastLog.UpstreamModel)
 }

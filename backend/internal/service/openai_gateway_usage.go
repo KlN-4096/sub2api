@@ -587,6 +587,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		AccountID:                account.ID,
 		RequestID:                requestID,
 		UpstreamRequestID:        usageUpstreamRequestIDPtr(account, result.UpstreamHeaders, result.OpenAIWSMode),
+		UpstreamRequestType:      upstreamUsageRequestType(result.UpstreamRequestType, result.UpstreamHeaders),
 		TurnState:                usageCodexTurnStatePtr(result.UpstreamHeaders),
 		TurnStateSent:            usageCodexTurnStateSentPtr(account, input.TurnStateSent),
 		Model:                    result.Model,

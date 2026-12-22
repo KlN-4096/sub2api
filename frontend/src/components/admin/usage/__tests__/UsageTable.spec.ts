@@ -93,6 +93,7 @@ const messages: Record<string, string> = {
   'usage.imageTotalPrice': 'Image total price',
   'usage.stream': 'Stream',
   'usage.sync': 'Sync',
+  'usage.ws': 'WS',
   'usage.nativeCompactionV2': 'Compaction',
   'admin.usage.billingModeToken': 'Token',
   'admin.usage.billingModePerRequest': 'Per request',
@@ -313,13 +314,14 @@ describe('admin UsageTable tooltip', () => {
     expect(wrapper.text()).not.toContain('x2')
   })
 
-  it('keeps the request type badge and adds a separate badge only for native compaction rows', () => {
+  it('shows both protocol directions independently without guessing the upstream on historical rows', async () => {
     const DataTableStreamStub = {
       props: ['data'],
       template: `
         <div>
           <div v-for="row in data" :key="row.request_id">
             <slot name="cell-stream" :row="row" />
+            <slot name="cell-upstream_request_type" :row="row" />
           </div>
         </div>
       `,
@@ -331,8 +333,17 @@ describe('admin UsageTable tooltip', () => {
             ...baseImageRow,
             request_id: 'req-compaction-stream',
             request_type: 'stream',
+            upstream_request_type: 'ws_v2',
             stream: true,
             native_compaction_v2: true,
+          },
+          {
+            ...baseImageRow,
+            request_id: 'req-ws-to-http',
+            request_type: 'ws_v2',
+            upstream_request_type: 'stream',
+            stream: true,
+            native_compaction_v2: false,
           },
           {
             ...baseImageRow,
@@ -356,11 +367,13 @@ describe('admin UsageTable tooltip', () => {
     })
 
     const requestBadges = wrapper.findAll('[data-testid="request-type-badge"]')
-    expect(requestBadges).toHaveLength(2)
-    expect(requestBadges[0].text()).toBe('Stream')
-    expect(requestBadges[1].text()).toBe('Sync')
+    expect(requestBadges.map(b => b.text())).toEqual(['Stream', 'WS', 'Sync'])
+    expect(wrapper.findAll('[data-testid="upstream-request-type-badge"]').map(b => b.text())).toEqual(['WS', 'Stream', '—'])
     expect(wrapper.findAll('[data-testid="native-compaction-badge"]')).toHaveLength(1)
     expect(wrapper.get('[data-testid="native-compaction-badge"]').text()).toBe('Compaction')
+    await wrapper.setProps({ showUpstreamEndpoint: false })
+    expect(wrapper.find('[data-testid="upstream-request-type-badge"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="request-type-badge"]')).toHaveLength(3)
   })
 
   it.each([

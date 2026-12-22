@@ -808,8 +808,14 @@ func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
 	}
 	usageLog := usageLogFromServiceUser(l)
 	usageLog.UpstreamEndpoint = l.UpstreamEndpoint
+	var upstreamType *string
+	if transport := l.UpstreamRequestType.UpstreamTransport(); transport != service.RequestTypeUnknown {
+		value := transport.String()
+		upstreamType = &value
+	}
 	return &AdminUsageLog{
 		UsageLog:                   usageLog,
+		UpstreamRequestType:        upstreamType,
 		UpstreamModel:              l.UpstreamModel,
 		UpstreamReasoningEffort:    adminUpstreamReasoningEffort(l),
 		UpstreamResponseModel:      l.UpstreamResponseModel,

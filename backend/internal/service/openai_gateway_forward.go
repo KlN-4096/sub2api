@@ -1420,6 +1420,7 @@ func (s *OpenAIGatewayService) Forward(
 		var firstTokenMs *int
 		var firstAnswerMs *int
 		responseID := ""
+		upstreamType := RequestTypeStream
 		imageCount := 0
 		searchCount := 0
 		var imageOutputSizes []string
@@ -1512,6 +1513,7 @@ func (s *OpenAIGatewayService) Forward(
 				return nil, err
 			}
 			usage = nonStreamResult.usage
+			upstreamType = nonStreamResult.upstreamType
 			responseID = strings.TrimSpace(nonStreamResult.responseID)
 			imageCount = nonStreamResult.imageCount
 			imageOutputSizes = nonStreamResult.imageOutputSizes
@@ -1546,7 +1548,8 @@ func (s *OpenAIGatewayService) Forward(
 			UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
 			ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
 			ReasoningEffort:               reasoningEffort,
-			Stream:                        reqStream,
+			Stream:                        reqStream || openAICompactClientWantsStream(c),
+			UpstreamRequestType:           upstreamType,
 			OpenAIWSMode:                  false,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
