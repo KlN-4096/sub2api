@@ -29,6 +29,7 @@ func ReadOpenAIWSClientMessage(
 		timeout,
 		timeoutStatus,
 		timeoutReason,
+		time.Time{},
 		nil,
 		nil,
 		nil,
@@ -44,6 +45,7 @@ func readOpenAIWSClientMessageWithTimeoutStart(
 	timeout time.Duration,
 	timeoutStatus coderws.StatusCode,
 	timeoutReason string,
+	retireAt time.Time,
 	timeoutStart <-chan struct{},
 	timeoutActive func() bool,
 	readClient func() (coderws.MessageType, []byte, error),
@@ -66,12 +68,22 @@ func readOpenAIWSClientMessageWithTimeoutStart(
 
 	var timer *time.Timer
 	var timeoutCh <-chan time.Time
+	reason := timeoutReason
 	startTimeout := func() {
-		if timeout <= 0 || (timeoutActive != nil && !timeoutActive()) {
+		if timeoutActive != nil && !timeoutActive() {
+			return
+		}
+		delay := timeout
+		reason = timeoutReason
+		if !retireAt.IsZero() {
+			if remaining := time.Until(retireAt); delay <= 0 || remaining <= delay {
+				delay, reason = remaining, openAIWSRetireReason
+			}
+		} else if delay <= 0 {
 			return
 		}
 		if timer == nil {
-			timer = time.NewTimer(timeout)
+			timer = time.NewTimer(delay)
 		} else {
 			if !timer.Stop() {
 				select {
@@ -79,13 +91,11 @@ func readOpenAIWSClientMessageWithTimeoutStart(
 				default:
 				}
 			}
-			timer.Reset(timeout)
+			timer.Reset(delay)
 		}
 		timeoutCh = timer.C
 	}
-	if timeoutActive == nil || timeoutActive() {
-		startTimeout()
-	}
+	startTimeout()
 	defer func() {
 		if timer != nil {
 			timer.Stop()
@@ -106,7 +116,7 @@ func readOpenAIWSClientMessageWithTimeoutStart(
 		case <-timeoutStart:
 			startTimeout()
 		case <-timeoutCh:
-			return closeAndJoin(timeoutStatus, timeoutReason, context.DeadlineExceeded)
+			return closeAndJoin(timeoutStatus, reason, context.DeadlineExceeded)
 		case <-controlCtx.Done():
 			cause := context.Cause(controlCtx)
 			if errors.Is(cause, ErrOpenAIWSIngressLeaseLost) {

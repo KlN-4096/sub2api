@@ -375,6 +375,40 @@ func TestOpsErrorLoggerMiddleware_RecordsRecoveredUpstreamTelemetryOutsideFailur
 	require.Equal(t, http.StatusTooManyRequests, persistedEvents[0].UpstreamStatusCode)
 }
 
+func TestOpsErrorLoggerMiddleware_ClientGoneAfterKeepaliveIsNotRecovery(t *testing.T) {
+	setupOpsErrorLogTestQueue(t, 2)
+	gin.SetMode(gin.TestMode)
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.Use(OpsErrorLoggerMiddleware(ops))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	router.POST("/v1/responses", func(c *gin.Context) {
+		c.Set(opsStreamKey, true)
+		c.Set(opsAccountIDKey, int64(7))
+		c.Header("Content-Type", "text/event-stream")
+		_, _ = c.Writer.WriteString(":\n\n")
+		c.Writer.Flush()
+		c.Set(service.OpsUpstreamErrorsKey, []*service.OpsUpstreamErrorEvent{{
+			AccountID: 7, UpstreamStatusCode: http.StatusGatewayTimeout, Kind: "first_output_timeout",
+			Message: "no semantic output before deadline",
+		}})
+		cancel()
+		require.True(t, failoverClientGone(c))
+	})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, ":\n\n", rec.Body.String())
+	require.Equal(t, int64(1), OpsErrorLogQueueLength())
+	entry := (<-opsErrorLogQueue).entry
+	require.Equal(t, statusClientClosedRequest, entry.StatusCode)
+	require.NotNil(t, entry.UpstreamStatusCode)
+	require.Equal(t, http.StatusGatewayTimeout, *entry.UpstreamStatusCode)
+	require.NotContains(t, entry.ErrorMessage, "Recovered")
+	require.Equal(t, "upstream", entry.ErrorPhase)
+}
+
 func TestOpsErrorLoggerMiddleware_RecoveredTelemetryFiltersSkipMonitoringAttempts(t *testing.T) {
 	setupOpsErrorLogTestQueue(t, 2)
 	gin.SetMode(gin.TestMode)

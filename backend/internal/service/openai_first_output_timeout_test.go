@@ -92,6 +92,80 @@ func TestOpenAIForwardFirstOutputTimeoutIncludesResponseHeaderWait(t *testing.T)
 	}
 }
 
+func TestOpenAIFirstOutputConsecutiveTimeoutsOnlyRecord(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, account := newSSEBridgeTestService(t, "")
+		t.Cleanup(svc.firstOutputTimeouts.runs.Close)
+		svc.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 1
+		account.Extra["openai_ws_force_http"] = true
+		for i := 1; i <= 3; i++ {
+			up := &blockingOpenAIResponseHeaderUpstream{canceled: make(chan struct{})}
+			svc.httpUpstream = up
+			c, rec := sseBridgeContext()
+			body := []byte(fmt.Sprintf(`{"model":"gpt-5.5","stream":true,"input":[{"role":"user","content":"private text"}],"client_metadata":{"turn_id":"turn-%d"}}`, i))
+			_, err := svc.Forward(context.Background(), c, account, body)
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.Equal(t, http.StatusGatewayTimeout, failover.StatusCode)
+			require.True(t, failover.SafeToFailoverAfterWrite)
+			require.Empty(t, rec.Header().Get("Retry-After"))
+			require.Empty(t, rec.Body.String())
+			select {
+			case <-up.canceled:
+			default:
+				t.Fatal("request did not reach upstream")
+			}
+			raw, _ := c.Get(OpsUpstreamErrorsKey)
+			events, ok := raw.([]*OpsUpstreamErrorEvent)
+			require.True(t, ok)
+			require.Len(t, events, 1)
+			detail := events[0].Detail
+			require.NotContains(t, detail, "private text")
+			require.NotContains(t, detail, "test-session")
+			if i == 1 {
+				require.NotContains(t, detail, "consecutive_timeouts")
+			} else {
+				require.Contains(t, detail, fmt.Sprintf("consecutive_timeouts=%d", i))
+			}
+		}
+	})
+}
+
+func TestOpenAIFirstOutputConsecutiveTimeoutScope(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var tracker openAIFirstOutputTimeouts
+		defer tracker.runs.Close()
+		const body = `{"model":"gpt-6.3-astra","input":[{"role":"user","content":"one"}],"reasoning":{"effort":"high"}}`
+		timeout := &UpstreamFailoverError{StatusCode: http.StatusGatewayTimeout, ResponseBody: []byte(`{"error":{"type":"first_output_timeout"}}`)}
+		attempt := func(id, key int64, thread, payload string, start time.Time, err error) string {
+			t.Helper()
+			c, _ := sseBridgeContext()
+			c.Set("api_key", &APIKey{ID: key})
+			c.Request.Header.Set("thread-id", thread)
+			ev := &OpsUpstreamErrorEvent{AccountID: id, Kind: "first_output_timeout", Detail: "phase=semantic_output"}
+			c.Set(OpsUpstreamErrorsKey, []*OpsUpstreamErrorEvent{ev})
+			tracker.observe(c, id, []byte(payload), start, err)
+			return ev.Detail
+		}
+		const first = "phase=semantic_output"
+		require.Equal(t, first, attempt(1, 2, "main", body, time.Now(), timeout))
+		require.Equal(t, first, attempt(2, 2, "main", body, time.Now(), timeout))
+		require.Equal(t, first, attempt(1, 3, "main", body, time.Now(), timeout))
+		require.Equal(t, first, attempt(1, 2, "child", body, time.Now(), timeout))
+		require.Equal(t, first+" consecutive_timeouts=2", attempt(1, 2, "main", body, time.Now(), timeout))
+		require.Equal(t, first, attempt(1, 2, "main", body, time.Now().Add(-time.Second), timeout), "overlapping requests are not retries")
+		require.Equal(t, first, attempt(1, 2, "main", strings.Replace(body, "high", "low", 1), time.Now(), timeout))
+		require.Equal(t, first, attempt(1, 2, "main", strings.Replace(body, "one", "two", 1), time.Now(), timeout))
+		require.Equal(t, first, attempt(1, 2, "main", body, time.Now(), timeout))
+		for _, other := range []error{nil, errors.New("unrelated error"), &UpstreamFailoverError{StatusCode: http.StatusGatewayTimeout}} {
+			require.Equal(t, first, attempt(1, 2, "main", body, time.Now(), other))
+			require.Equal(t, first, attempt(1, 2, "main", body, time.Now(), timeout))
+		}
+		time.Sleep(firstOutputRepeatWindow + time.Second)
+		require.Equal(t, first, attempt(1, 2, "main", body, time.Now(), timeout))
+	})
+}
+
 func TestOpenAINativeFirstOutputTimeoutDisabledPreservesSynchronousStream(t *testing.T) {
 	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
 		OpenAIFirstOutputTimeoutSeconds: 0,
@@ -112,6 +186,39 @@ func TestOpenAINativeFirstOutputTimeoutDisabledPreservesSynchronousStream(t *tes
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Contains(t, rec.Body.String(), "response.completed")
+}
+
+func TestOpenAINativeFirstOutputTimeoutCapturesBridgeProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, account := newSSEBridgeTestService(t, "")
+		svc.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 120
+		svc.cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 600
+		conn := &openAIWSCaptureConn{
+			events: [][]byte{
+				[]byte(`{"type":"response.created","response":{"id":"resp_private","usage":null}}`),
+				[]byte(`{"type":"response.in_progress","response":{"id":"resp_private","usage":null}}`),
+				sseBridgeCompleted("resp_private"),
+			},
+			readDelays: []time.Duration{150 * time.Millisecond, time.Second, 4 * time.Minute},
+		}
+		svc.openaiWSPool.setClientDialerForTest(&openAIWSCaptureDialer{conn: conn})
+		c, _ := sseBridgeContext()
+		start := time.Now()
+		_, err := svc.Forward(c.Request.Context(), c, account, sseBridgeBody(sseBridgeFirst))
+		var failover *UpstreamFailoverError
+		require.ErrorAs(t, err, &failover)
+		require.Equal(t, http.StatusGatewayTimeout, failover.StatusCode)
+		require.Equal(t, 120*time.Second, time.Since(start))
+		require.Len(t, conn.rawWrites, 1)
+		events, ok := c.MustGet(OpsUpstreamErrorsKey).([]*OpsUpstreamErrorEvent)
+		require.True(t, ok)
+		require.Len(t, events, 1)
+		require.Equal(t, opsProxyNameUnknown, events[0].ProxyName)
+		require.Contains(t, events[0].Detail, "transport=ws_v2")
+		require.Contains(t, events[0].Detail, "first_frame_ms=150")
+		require.Contains(t, events[0].Detail, "progress=in_progress")
+		require.NotContains(t, events[0].Detail, "resp_private")
+	})
 }
 
 func TestOpenAINativeFirstOutputTimeoutIgnoresPreambleAndCleansReader(t *testing.T) {
@@ -162,12 +269,10 @@ func TestNewOpenAIFirstOutputTimeoutErrorRecordsCallerProxyAttribution(t *testin
 	proxyID := int64(10060)
 	account := &Account{ID: 1, Name: "acc", Platform: PlatformOpenAI, ProxyID: &proxyID, Proxy: &Proxy{ID: proxyID, Name: "ws-proxy"}}
 
-	// WebSocket callers pass the WS attribution; HTTP callers pass the HTTP one.
-	wsID, wsName := opsUpstreamWSProxyAttribution(&Account{ID: 2, Platform: PlatformOpenAI})
 	_ = svc.newOpenAIFirstOutputTimeoutError(context.Background(), c, &Account{ID: 2, Name: "ws", Platform: PlatformOpenAI},
-		wsID, wsName, time.Now(), "gpt-5.5", "", time.Second, "websocket_first_semantic_output", nil)
+		openAIFirstOutputObservation{websocket: true}, time.Now(), "gpt-5.5", "", time.Second, "websocket_first_semantic_output", nil)
 	_ = svc.newOpenAIFirstOutputTimeoutError(context.Background(), c, account,
-		opsUpstreamProxyID(account), opsUpstreamProxyName(account), time.Now(), "gpt-5.5", "", time.Second, "semantic_output", nil)
+		openAIFirstOutputObservation{}, time.Now(), "gpt-5.5", "", time.Second, "semantic_output", nil)
 
 	raw, ok := c.Get(OpsUpstreamErrorsKey)
 	require.True(t, ok)
@@ -177,6 +282,8 @@ func TestNewOpenAIFirstOutputTimeoutErrorRecordsCallerProxyAttribution(t *testin
 	require.Equal(t, "first_output_timeout", events[0].Kind)
 	require.Nil(t, events[0].ProxyID)
 	require.Equal(t, opsProxyNameUnknown, events[0].ProxyName)
+	require.Contains(t, events[0].Detail, "transport=ws_v2")
+	require.Contains(t, events[1].Detail, "transport=http_sse")
 	require.NotNil(t, events[1].ProxyID)
 	require.Equal(t, proxyID, *events[1].ProxyID)
 	require.Equal(t, "ws-proxy", events[1].ProxyName)
