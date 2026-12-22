@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -2950,6 +2951,40 @@ func TestGatewayServiceCalculateRecordUsageCost_GroupImagePriceOverridesChannelI
 	require.Equal(t, string(BillingModeImage), cost.BillingMode)
 	require.InDelta(t, 0.042, cost.TotalCost, 1e-12)
 	require.InDelta(t, 0.042, cost.ActualCost, 1e-12)
+}
+
+func TestRecordUsageSeparatesInboundAndUpstreamTypes(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		stream, ws  bool
+		observed    RequestType
+		contentType string
+		in, out     RequestType
+	}{
+		{"sse_ws", true, false, RequestTypeWSV2, "text/event-stream", RequestTypeStream, RequestTypeWSV2},
+		{"ws_sse", true, true, RequestTypeStream, "", RequestTypeWSV2, RequestTypeStream},
+		{"ws_ws", true, true, RequestTypeWSV2, "", RequestTypeWSV2, RequestTypeWSV2},
+		{"sync_sse", false, false, RequestTypeUnknown, "text/event-stream; charset=utf-8", RequestTypeSync, RequestTypeStream},
+		{"sse_json", true, false, RequestTypeUnknown, "application/json", RequestTypeStream, RequestTypeSync},
+		{"unknown", true, false, RequestTypeUnknown, "", RequestTypeStream, RequestTypeUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &openAIRecordUsageLogRepoStub{inserted: true}
+			svc := newOpenAIRecordUsageServiceForTest(repo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+			require.NoError(t, svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+				Result: &OpenAIForwardResult{
+					Model: "gpt-5", Stream: tc.stream, OpenAIWSMode: tc.ws, UpstreamRequestType: tc.observed,
+					UpstreamHeaders: http.Header{"Content-Type": {tc.contentType}},
+					Duration:        time.Second, Usage: OpenAIUsage{InputTokens: 10, OutputTokens: 4},
+				},
+				APIKey: &APIKey{ID: 20, UserID: 21, Group: &Group{RateMultiplier: 1}},
+				User:   &User{ID: 21}, Account: &Account{ID: 22},
+			}))
+			require.NotNil(t, repo.lastLog)
+			require.Equal(t, tc.in, repo.lastLog.EffectiveRequestType())
+			require.Equal(t, tc.out, repo.lastLog.UpstreamRequestType)
+		})
+	}
 }
 
 func TestRecordUsageKeepsCompactionSemanticFlagOrthogonalToTransport(t *testing.T) {

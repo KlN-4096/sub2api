@@ -393,6 +393,8 @@ export default {
     path: 'Path',
     inboundEndpoint: 'Inbound Endpoint',
     upstreamEndpoint: 'Upstream Endpoint',
+    inboundType: 'Inbound Type',
+    upstreamType: 'Outbound Type',
     type: 'Type',
     tokens: 'Tokens',
     cost: 'Cost',

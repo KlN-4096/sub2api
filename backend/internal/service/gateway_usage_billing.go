@@ -1597,6 +1597,7 @@ func (s *GatewayService) buildRecordUsageLog(
 		AccountID:                account.ID,
 		RequestID:                requestID,
 		UpstreamRequestID:        usageUpstreamRequestIDPtr(account, result.UpstreamHeaders, false),
+		UpstreamRequestType:      upstreamUsageRequestType(RequestTypeUnknown, result.UpstreamHeaders),
 		Model:                    result.Model,
 		RequestedModel:           requestedModel,
 		UpstreamModel:            optionalTrimmedStringPtr(result.UpstreamModel),

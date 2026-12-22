@@ -12,7 +12,7 @@ import (
 )
 
 // TestPrepareUsageLogInsert_SafetyBufferingArgWiring 把 safety_buffering_enabled /
-// safety_buffering_faster_model 钉在倒数第 10、第 9 位（其后还有路由 5 列与 TPS 2 列），与
+// safety_buffering_faster_model 钉在倒数第 11、第 10 位（其后有路由、TPS、上游类型和时间），与
 // 插入清单契约同步（usage_log_repo_insert_shape_unit_test.go）。
 func TestPrepareUsageLogInsert_SafetyBufferingArgWiring(t *testing.T) {
 	enabled := true
@@ -29,17 +29,17 @@ func TestPrepareUsageLogInsert_SafetyBufferingArgWiring(t *testing.T) {
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
 
 	n := len(prepared.args)
-	enabledArg, ok := prepared.args[n-10].(sql.NullBool)
-	require.True(t, ok, "safety_buffering_enabled 应是 sql.NullBool，实际 %T", prepared.args[n-10])
+	enabledArg, ok := prepared.args[n-11].(sql.NullBool)
+	require.True(t, ok, "safety_buffering_enabled 应是 sql.NullBool，实际 %T", prepared.args[n-11])
 	require.True(t, enabledArg.Valid)
 	require.True(t, enabledArg.Bool)
-	require.Equal(t, "boolean", usageLogInsertArgTypes[n-10])
+	require.Equal(t, "boolean", usageLogInsertArgTypes[n-11])
 
-	fasterArg, ok := prepared.args[n-9].(sql.NullString)
-	require.True(t, ok, "safety_buffering_faster_model 应是 sql.NullString，实际 %T", prepared.args[n-9])
+	fasterArg, ok := prepared.args[n-10].(sql.NullString)
+	require.True(t, ok, "safety_buffering_faster_model 应是 sql.NullString，实际 %T", prepared.args[n-10])
 	require.True(t, fasterArg.Valid)
 	require.Equal(t, faster, fasterArg.String)
-	require.Equal(t, "text", usageLogInsertArgTypes[n-9])
+	require.Equal(t, "text", usageLogInsertArgTypes[n-10])
 
 	_, ok = prepared.args[n-1].(time.Time)
 	require.True(t, ok, "created_at 必须仍在末位，实际 %T", prepared.args[n-1])
@@ -48,10 +48,10 @@ func TestPrepareUsageLogInsert_SafetyBufferingArgWiring(t *testing.T) {
 		UserID: 1, APIKeyID: 2, RequestID: "client:safety-buffering-absent", Model: "gpt-6-astra",
 		CreatedAt: time.Now().UTC(),
 	})
-	nullEnabled, ok := absent.args[n-10].(sql.NullBool)
+	nullEnabled, ok := absent.args[n-11].(sql.NullBool)
 	require.True(t, ok)
 	require.False(t, nullEnabled.Valid, "上游没带头时必须写 NULL，而不是 false")
-	nullFaster, ok := absent.args[n-9].(sql.NullString)
+	nullFaster, ok := absent.args[n-10].(sql.NullString)
 	require.True(t, ok)
 	require.False(t, nullFaster.Valid, "上游没带头时必须写 NULL，而不是空串")
 
@@ -71,12 +71,12 @@ type usageLogTailScannerStub struct {
 func (s usageLogTailScannerStub) Scan(dest ...any) error {
 	s.t.Helper()
 	n := len(dest)
-	require.GreaterOrEqual(s.t, n, 10)
-	enabled, ok := dest[n-10].(*sql.NullBool)
-	require.True(s.t, ok, "倒数第 10 个 scan 目标应是 *sql.NullBool，实际 %T", dest[n-10])
+	require.GreaterOrEqual(s.t, n, 11)
+	enabled, ok := dest[n-11].(*sql.NullBool)
+	require.True(s.t, ok, "倒数第 11 个 scan 目标应是 *sql.NullBool，实际 %T", dest[n-11])
 	*enabled = s.enabled
-	faster, ok := dest[n-9].(*sql.NullString)
-	require.True(s.t, ok, "倒数第 9 个 scan 目标应是 *sql.NullString，实际 %T", dest[n-9])
+	faster, ok := dest[n-10].(*sql.NullString)
+	require.True(s.t, ok, "倒数第 10 个 scan 目标应是 *sql.NullString，实际 %T", dest[n-10])
 	*faster = s.faster
 	created, ok := dest[n-1].(*time.Time)
 	require.True(s.t, ok, "created_at 必须仍在末位，实际 %T", dest[n-1])

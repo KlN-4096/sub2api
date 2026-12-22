@@ -117,6 +117,7 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // route_pair_pool_version
 			sqlmock.AnyArg(), // first_answer_ms
 			sqlmock.AnyArg(), // reasoning_tokens
+			sqlmock.AnyArg(), // upstream_request_type
 			createdAt,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(99), createdAt))
@@ -227,6 +228,7 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // route_pair_pool_version
 			sqlmock.AnyArg(), // first_answer_ms
 			sqlmock.AnyArg(), // reasoning_tokens
+			sqlmock.AnyArg(), // upstream_request_type
 			createdAt,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(100), createdAt))
@@ -309,9 +311,9 @@ func TestPrepareUsageLogInsert_PersistsNativeCompactionV2WithoutChangingRequestT
 
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
 	// 尾部：native_compaction_v2 在 cache buckets ×2、turn_state ×4、
-	// safety_buffering ×2、route_* ×5 与 TPS ×2 之前，倒数第 17。
-	require.Equal(t, "boolean", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-17])
-	require.Equal(t, true, prepared.args[len(prepared.args)-17])
+	// safety_buffering ×2、route_* ×5、TPS ×2 与 upstream_request_type 之前。
+	require.Equal(t, "boolean", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-18])
+	require.Equal(t, true, prepared.args[len(prepared.args)-18])
 	require.Equal(t, int16(service.RequestTypeStream), prepared.args[30])
 	require.Equal(t, service.RequestTypeStream, log.RequestType)
 	require.True(t, log.Stream)
@@ -940,6 +942,28 @@ func TestBuildRequestTypeFilterConditionLegacyFallback(t *testing.T) {
 	}
 }
 
+func TestPrepareUsageLogInsert_UpstreamRequestType(t *testing.T) {
+	for _, tc := range []struct {
+		upstream service.RequestType
+		want     sql.NullInt16
+	}{
+		{service.RequestTypeUnknown, sql.NullInt16{}},
+		{service.RequestTypeCyberBlocked, sql.NullInt16{}},
+		{service.RequestTypeSync, sql.NullInt16{Int16: 1, Valid: true}},
+		{service.RequestTypeStream, sql.NullInt16{Int16: 2, Valid: true}},
+		{service.RequestTypeWSV2, sql.NullInt16{Int16: 3, Valid: true}},
+		{service.RequestTypeLive, sql.NullInt16{Int16: 5, Valid: true}},
+	} {
+		log := &service.UsageLog{RequestType: service.RequestTypeStream, UpstreamRequestType: tc.upstream}
+		prepared := prepareUsageLogInsert(log)
+		idx := len(prepared.args) - 2
+		require.Equal(t, "smallint", usageLogInsertArgTypes[idx])
+		require.Equal(t, tc.want, prepared.args[idx])
+		require.True(t, log.Stream)
+		require.False(t, log.OpenAIWSMode)
+	}
+}
+
 type usageLogScannerStub struct {
 	values []any
 }
@@ -1027,9 +1051,11 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{}, // route_pair_pool_version
 			sql.NullInt64{},  // first_answer_ms
 			sql.NullInt64{},  // reasoning_tokens
+			sql.NullInt16{},  // upstream_request_type
 			now,
 		}})
 		require.NoError(t, err)
+		require.Equal(t, service.RequestTypeUnknown, log.UpstreamRequestType)
 		require.Equal(t, 2, log.ImageCount)
 		require.NotNil(t, log.ImageSize)
 		require.Equal(t, "4K", *log.ImageSize)
@@ -1122,9 +1148,11 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // route_pair_pool_version
 			sql.NullInt64{},   // first_answer_ms
 			sql.NullInt64{},   // reasoning_tokens
+			sql.NullInt16{Int16: int16(service.RequestTypeStream), Valid: true},
 			now,
 		}})
 		require.NoError(t, err)
+		require.Equal(t, service.RequestTypeStream, log.UpstreamRequestType)
 		require.NotNil(t, log.ServiceTier)
 		require.Equal(t, "priority", *log.ServiceTier)
 		require.Equal(t, service.RequestTypeWSV2, log.RequestType)
@@ -1200,9 +1228,11 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // route_pair_pool_version
 			sql.NullInt64{},   // first_answer_ms
 			sql.NullInt64{},   // reasoning_tokens
+			sql.NullInt16{Int16: int16(service.RequestTypeWSV2), Valid: true},
 			now,
 		}})
 		require.NoError(t, err)
+		require.Equal(t, service.RequestTypeWSV2, log.UpstreamRequestType)
 		require.NotNil(t, log.ServiceTier)
 		require.Equal(t, "flex", *log.ServiceTier)
 		require.Equal(t, service.RequestTypeStream, log.RequestType)
@@ -1279,6 +1309,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // route_pair_pool_version
 			sql.NullInt64{},   // first_answer_ms
 			sql.NullInt64{},   // reasoning_tokens
+			sql.NullInt16{},   // upstream_request_type
 			now,
 		}})
 		require.NoError(t, err)

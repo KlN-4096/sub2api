@@ -170,8 +170,8 @@
 
         <template #cell-stream="{ row }">
           <div class="flex flex-wrap items-center gap-1">
-            <span data-testid="request-type-badge" class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium" :class="getRequestTypeBadgeClass(row)">
-              {{ getRequestTypeLabel(row) }}
+            <span data-testid="request-type-badge" class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium" :class="getRequestTypeBadgeClass(resolveUsageRequestType(row))">
+              {{ usageRequestTypeLabel(resolveUsageRequestType(row), t) }}
             </span>
             <span
               v-if="row.native_compaction_v2"
@@ -181,6 +181,16 @@
               {{ t('usage.nativeCompactionV2') }}
             </span>
           </div>
+        </template>
+
+        <template v-if="props.showUpstreamEndpoint" #cell-upstream_request_type="{ row }">
+          <span
+            data-testid="upstream-request-type-badge"
+            class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium"
+            :class="getRequestTypeBadgeClass(row.upstream_request_type)"
+          >
+            {{ usageRequestTypeLabel(row.upstream_request_type, t) }}
+          </span>
         </template>
 
         <template #cell-billing_mode="{ row }">
@@ -682,7 +692,7 @@ import { getTooltipPosition } from '@/utils/floatingPanel'
 import { formatCacheTokens, formatMultiplier } from '@/utils/formatters'
 import { formatTokenPricePerMillion } from '@/utils/usagePricing'
 import { getUsageServiceTierLabel } from '@/utils/usageServiceTier'
-import { resolveUsageRequestType } from '@/utils/usageRequestType'
+import { resolveUsageRequestType, usageRequestTypeLabel } from '@/utils/usageRequestType'
 import { formatUsageTps } from '@/utils/usageTps'
 import {
   LATENCY_BAR_CLASSES,
@@ -727,7 +737,7 @@ import EmptyState from '@/components/common/EmptyState.vue'
 import IpGeoCell from '@/components/common/IpGeoCell.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { fetchBatch, getEntry } from '@/utils/ipGeoLookup'
-import type { AdminUsageLog } from '@/types'
+import type { AdminUsageLog, UsageRequestType } from '@/types'
 import type { Column } from '@/components/common/types'
 
 interface Props {
@@ -932,20 +942,8 @@ const tokenTooltipPosition = ref({ x: 0, y: 0 })
 const tokenTooltipEl = ref<HTMLElement | null>(null)
 const tokenTooltipData = ref<AdminUsageLog | null>(null)
 
-const getRequestTypeLabel = (row: AdminUsageLog): string => {
-  const requestType = resolveUsageRequestType(row)
-  if (requestType === 'cyber') return t('usage.cyber')
-  if (requestType === 'probe') return t('usage.probe')
-  if (requestType === 'gwpool_degraded') return t('usage.gwpoolDegraded')
-  if (requestType === 'live') return t('usage.live')
-  if (requestType === 'ws_v2') return t('usage.ws')
-  if (requestType === 'stream') return t('usage.stream')
-  if (requestType === 'sync') return t('usage.sync')
-  return t('usage.unknown')
-}
-
-const getRequestTypeBadgeClass = (row: AdminUsageLog): string => {
-  const requestType = resolveUsageRequestType(row)
+const getRequestTypeBadgeClass = (requestType?: UsageRequestType | null): string => {
+  if (!requestType) return 'text-gray-400 dark:text-gray-500'
   if (requestType === 'cyber') return 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200'
   if (requestType === 'probe') return 'bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200'
   if (requestType === 'gwpool_degraded') return 'bg-rose-100 text-rose-800 dark:bg-rose-900 dark:text-rose-200'

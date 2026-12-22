@@ -157,6 +157,7 @@ func TestOpenAIGatewayService_OAuthStreamFalseWithoutUpstreamContentTypeReturnsJ
 
 		require.True(t, gjson.GetBytes(upstream.lastBody, "stream").Bool(), "passthrough=%v", passthrough)
 		require.False(t, result.Stream, "passthrough=%v", passthrough)
+		require.Equal(t, RequestTypeStream, result.UpstreamRequestType, "passthrough=%v", passthrough)
 		requireSingleJSONResponsesObject(t, rec)
 	}
 }

@@ -87,6 +87,29 @@ func (s *UsageLogRepoSuite) TestCreate() {
 	s.Require().NotZero(log.ID)
 }
 
+func (s *UsageLogRepoSuite) TestUpstreamRequestTypeRoundTrip() {
+	user := mustCreateUser(s.T(), s.client, &service.User{Email: "usage-transport@test.com"})
+	key := mustCreateApiKey(s.T(), s.client, &service.APIKey{UserID: user.ID, Key: "sk-usage-transport", Name: "k"})
+	account := mustCreateAccount(s.T(), s.client, &service.Account{Name: "usage-transport"})
+	for _, pair := range []struct{ in, out service.RequestType }{
+		{service.RequestTypeStream, service.RequestTypeWSV2},
+		{service.RequestTypeWSV2, service.RequestTypeStream},
+		{service.RequestTypeSync, service.RequestTypeUnknown},
+	} {
+		log := &service.UsageLog{
+			UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID, RequestID: uuid.NewString(),
+			Model: "gpt-5", RequestType: pair.in, UpstreamRequestType: pair.out,
+		}
+		_, err := s.repo.Create(s.ctx, log)
+		s.Require().NoError(err)
+		row, err := s.repo.GetByID(s.ctx, log.ID)
+		s.Require().NoError(err)
+		s.Require().Equal(pair.in, row.RequestType)
+		s.Require().Equal(pair.out, row.UpstreamRequestType)
+		s.Require().Equal(pair.in == service.RequestTypeWSV2, row.OpenAIWSMode)
+	}
+}
+
 func TestUsageLogRepositoryCreate_BatchPathConcurrent(t *testing.T) {
 	ctx := context.Background()
 	client := testEntClient(t)
@@ -106,16 +129,18 @@ func TestUsageLogRepositoryCreate_BatchPathConcurrent(t *testing.T) {
 	for i := 0; i < total; i++ {
 		i := i
 		logs[i] = &service.UsageLog{
-			UserID:       user.ID,
-			APIKeyID:     apiKey.ID,
-			AccountID:    account.ID,
-			RequestID:    uuid.NewString(),
-			Model:        "claude-3",
-			InputTokens:  10 + i,
-			OutputTokens: 20 + i,
-			TotalCost:    0.5,
-			ActualCost:   0.5,
-			CreatedAt:    time.Now().UTC(),
+			UserID:              user.ID,
+			APIKeyID:            apiKey.ID,
+			AccountID:           account.ID,
+			RequestID:           uuid.NewString(),
+			RequestType:         service.RequestTypeStream,
+			UpstreamRequestType: service.RequestTypeWSV2,
+			Model:               "claude-3",
+			InputTokens:         10 + i,
+			OutputTokens:        20 + i,
+			TotalCost:           0.5,
+			ActualCost:          0.5,
+			CreatedAt:           time.Now().UTC(),
 		}
 		go func() {
 			defer wg.Done()
@@ -131,7 +156,7 @@ func TestUsageLogRepositoryCreate_BatchPathConcurrent(t *testing.T) {
 	}
 
 	var count int
-	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM usage_logs WHERE api_key_id = $1", apiKey.ID).Scan(&count))
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM usage_logs WHERE api_key_id = $1 AND request_type = $2 AND upstream_request_type = $3", apiKey.ID, service.RequestTypeStream, service.RequestTypeWSV2).Scan(&count))
 	require.Equal(t, total, count)
 }
 
@@ -278,12 +303,14 @@ func TestUsageLogRepositoryCreateBestEffort_BatchPathDuplicateRequestID(t *testi
 		CreatedAt:    time.Now().UTC(),
 	}
 
+	log1.RequestType = service.RequestTypeWSV2
+	log1.UpstreamRequestType = service.RequestTypeStream
 	require.NoError(t, repo.CreateBestEffort(ctx, log1))
 	require.NoError(t, repo.CreateBestEffort(ctx, log2))
 
 	require.Eventually(t, func() bool {
 		var count int
-		err := integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM usage_logs WHERE request_id = $1 AND api_key_id = $2", requestID, apiKey.ID).Scan(&count)
+		err := integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM usage_logs WHERE request_id = $1 AND api_key_id = $2 AND request_type = $3 AND upstream_request_type = $4", requestID, apiKey.ID, service.RequestTypeWSV2, service.RequestTypeStream).Scan(&count)
 		return err == nil && count == 1
 	}, 3*time.Second, 20*time.Millisecond)
 }

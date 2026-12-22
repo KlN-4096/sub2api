@@ -399,6 +399,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	var firstAnswerMs *int
 	responseID := ""
 	upstreamPassthroughModel := ""
+	upstreamType := RequestTypeStream
 	imageCount := 0
 	var imageOutputSizes []string
 	for {
@@ -548,6 +549,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				return nil, handleErr
 			}
 			usage = result.usage
+			upstreamType = result.upstreamType
 			responseID = strings.TrimSpace(result.responseID)
 			imageCount = result.imageCount
 			imageOutputSizes = result.imageOutputSizes
@@ -583,7 +585,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
 		ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
 		ReasoningEffort:               reasoningEffort,
-		Stream:                        reqStream,
+		Stream:                        reqStream || openAICompactClientWantsStream(c),
+		UpstreamRequestType:           upstreamType,
 		OpenAIWSMode:                  false,
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
@@ -1346,6 +1349,7 @@ type openaiStreamingResultPassthrough struct {
 
 type openaiNonStreamingResultPassthrough struct {
 	*OpenAIUsage
+	upstreamType     RequestType
 	usage            *OpenAIUsage
 	responseID       string
 	imageCount       int
@@ -3099,6 +3103,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	}
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,
+		upstreamType:     RequestTypeSync,
 		usage:            usage,
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(body),
@@ -3195,6 +3200,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,
+		upstreamType:     RequestTypeStream,
 		usage:            usage,
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:       countOpenAIImageOutputsFromSSEBody(bodyText),

@@ -242,6 +242,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketRawRelay(
 			RequestedReasoningEffort: meta.requestedReasoningEffort.Load(),
 			Stream:                   true,
 			OpenAIWSMode:             true,
+			UpstreamRequestType:      RequestTypeWSV2,
 			ResponseHeaders:          cloneHeader(handshakeHeaders),
 		}
 	}

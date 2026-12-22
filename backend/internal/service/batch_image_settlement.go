@@ -275,6 +275,7 @@ func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *B
 		AccountRateMultiplier: &accountRateMultiplier,
 		BillingType:           BillingTypeBalance,
 		RequestType:           RequestTypeSync,
+		UpstreamRequestType:   RequestTypeSync,
 		BillingMode:           &billingMode,
 		ImageSize:             &imageSize,
 		SessionID:             job.SessionID,

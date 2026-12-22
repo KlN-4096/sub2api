@@ -1945,6 +1945,7 @@ export interface UsageLogAccountSummary {
 }
 
 export interface AdminUsageLog extends UsageLog {
+  upstream_request_type?: Extract<UsageRequestType, 'sync' | 'stream' | 'ws_v2' | 'live'> | null
   upstream_model?: string | null
   upstream_reasoning_effort?: string | null
   upstream_response_model?: string | null

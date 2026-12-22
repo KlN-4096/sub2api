@@ -8,6 +8,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUsageLogFromService_UpstreamTypeIsAdminOnly(t *testing.T) {
+	log := &service.UsageLog{RequestType: service.RequestTypeStream, UpstreamRequestType: service.RequestTypeWSV2}
+	admin := UsageLogFromServiceAdmin(log)
+	require.Equal(t, "stream", admin.RequestType)
+	require.True(t, admin.Stream)
+	require.False(t, admin.OpenAIWSMode)
+	require.NotNil(t, admin.UpstreamRequestType)
+	require.Equal(t, "ws_v2", *admin.UpstreamRequestType)
+	raw, err := json.Marshal(admin)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"upstream_request_type":"ws_v2"`)
+	raw, err = json.Marshal(UsageLogFromService(log))
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "upstream_request_type")
+
+	log.UpstreamRequestType = service.RequestTypeUnknown
+	require.Nil(t, UsageLogFromServiceAdmin(log).UpstreamRequestType)
+	log.UpstreamRequestType = service.RequestTypeCyberBlocked
+	require.Nil(t, UsageLogFromServiceAdmin(log).UpstreamRequestType)
+}
+
 func TestUsageLogFromService_IncludesOpenAIWSMode(t *testing.T) {
 	t.Parallel()
 

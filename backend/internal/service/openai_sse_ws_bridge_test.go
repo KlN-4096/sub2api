@@ -125,6 +125,7 @@ func TestSSEWSBridgeHTTPStreamReusesSocketAndSendsOnlySuffix(t *testing.T) {
 		require.Nil(t, sseBridgeHTTP(t, svc).lastReq, "opted-in streaming POST must use the WS upstream")
 		require.True(t, result.Stream)
 		require.False(t, result.OpenAIWSMode, "the client is still using SSE")
+		require.Equal(t, RequestTypeWSV2, result.UpstreamRequestType)
 		require.Equal(t, fmt.Sprintf("resp_%d", i+1), result.RequestID)
 		require.Equal(t, 3, result.Usage.InputTokens)
 		require.Equal(t, 1, result.Usage.OutputTokens)
@@ -264,6 +265,7 @@ func TestSSEWSBridgeOAuthAndHTTPPassthrough(t *testing.T) {
 				require.NotNil(t, result)
 				require.Equal(t, []string{"resp_one", "resp_two"}[i], result.ResponseID)
 				require.False(t, result.OpenAIWSMode)
+				require.Equal(t, RequestTypeWSV2, result.UpstreamRequestType)
 				require.Equal(t, "test-state", c.Writer.Header().Get(openAIWSTurnStateHeader))
 				require.Empty(t, c.Writer.Header().Get("Set-Cookie"))
 				if i == 1 {
@@ -695,6 +697,7 @@ func TestSSEWSBridgePreWriteFallbackKeepsOriginalHTTPBody(t *testing.T) {
 			res, err := svc.Forward(context.Background(), c, account, body)
 			require.NoError(t, err)
 			require.Equal(t, "resp_http", res.ResponseID)
+			require.Equal(t, RequestTypeStream, res.UpstreamRequestType)
 			require.Empty(t, dialer.conn.writes)
 			up := sseBridgeHTTP(t, svc)
 			require.NotNil(t, up.lastReq)

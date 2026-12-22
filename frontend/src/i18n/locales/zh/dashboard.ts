@@ -398,6 +398,8 @@ export default {
     path: '路径',
     inboundEndpoint: '入站端点',
     upstreamEndpoint: '上游端点',
+    inboundType: '入类型',
+    upstreamType: '出类型',
     type: '类型',
     tokens: 'Token',
     cost: '费用',
