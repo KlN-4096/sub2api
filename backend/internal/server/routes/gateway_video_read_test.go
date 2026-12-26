@@ -662,12 +662,14 @@ type videoRouteHarness struct {
 	billingRaw     *videoRouteBillingCache
 	concurrencyRaw *videoRouteConcurrencyCache
 	openAIGateway  *service.OpenAIGatewayService
+	handlers       *handler.Handlers
 	cfg            *config.Config
 }
 
 type videoRouteOptions struct {
 	moderationSvc *service.ContentModerationService
 	channelSvc    *service.ChannelService
+	tools         service.CodexToolRepository
 }
 
 func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string, accounts []service.Account, opts ...videoRouteOptions) *videoRouteHarness {
@@ -746,8 +748,15 @@ func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string
 		upstream, deferred, nil, nil, nil, nil, nil, nil, opt.channelSvc, pricingResolver,
 		compositeResolver, nil, nil,
 	)
+	var openAIAccounts service.AccountRepository = accountRepo
+	if opt.tools != nil {
+		openAIAccounts = struct {
+			service.AccountRepository
+			service.CodexToolRepository
+		}{accountRepo, opt.tools}
+	}
 	openAIGateway := service.NewOpenAIGatewayService(
-		accountRepo, nil, nil, &videoRouteUserRepo{}, nil, rateRepo, &videoRouteStickyCache{},
+		openAIAccounts, nil, nil, &videoRouteUserRepo{}, nil, rateRepo, &videoRouteStickyCache{},
 		cfg, nil, concurrencyService, billingService, nil, billingCache, upstream, deferred,
 		nil, nil, pricingResolver, opt.channelSvc, nil, nil, &videoRouteQuotaRepo{},
 	)
@@ -782,6 +791,7 @@ func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string
 
 	return &videoRouteHarness{
 		router:         router,
+		handlers:       handlers,
 		upstream:       upstream,
 		apiKeyRepo:     apiKeyRepo,
 		accountRepo:    accountRepo,

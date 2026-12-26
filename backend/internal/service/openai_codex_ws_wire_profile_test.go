@@ -250,7 +250,10 @@ func TestCodexDeviceWireProfileWSIngressTurnState(t *testing.T) {
 					// 第二帧：自带 turn-state 与时间戳、顶层键乱序——后续帧的收口点（passthrough
 					// 过滤回调 / ctx_pool sendAndRelay）必须与首帧同样处理：turn-state 保留、
 					// 戳重盖、字段序重排。
-					states := runCodexWSIngress(t, svc, account, inbound, []string{frame, codexWSSecondFrame})
+					secondFrame, err := sjson.Set(codexWSSecondFrame, "client_metadata."+openAIWSTurnMetadataHeader,
+						withSamplingLineage(t, inbound.Get(openAIWSTurnMetadataHeader)))
+					require.NoError(t, err)
+					states := runCodexWSIngress(t, svc, account, inbound, []string{frame, secondFrame})
 					require.Equal(t, []string{firstNonEmpty(own, "turn-state-1"), "own-2"}, states)
 
 					headers := dialer.Headers()
@@ -259,6 +262,8 @@ func TestCodexDeviceWireProfileWSIngressTurnState(t *testing.T) {
 					require.Len(t, upstream.rawWrites, 2)
 					sent := upstream.rawWrites[0]
 					second := upstream.rawWrites[1]
+					requireSamplingLineage(t, headers[0], second)
+					require.NotContains(t, string(sent), "sampling_request_id")
 					got := gjson.GetBytes(sent, "client_metadata."+openAICodexTurnStateHeader).String()
 					require.Equal(t, "own-2", gjson.GetBytes(second, "client_metadata."+openAICodexTurnStateHeader).String(), "第二帧自带的 turn-state 不被覆盖：%s", second)
 					if enabled {

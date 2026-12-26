@@ -13,8 +13,8 @@ import tempfile
 
 
 UPSTREAM = "https://github.com/openai/codex.git"
-BASELINE = "rust-v0.179.0"
-BASE_COMMIT = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+BASELINE = "rust-v0.180.0"
+BASE_COMMIT = "cc8ab2ea5654c15673ca3095fee461c88429a0c3"
 SOURCES = (
     "codex-rs/codex-api/src/common.rs",
     "codex-rs/codex-api/src/requests/headers.rs",
@@ -28,6 +28,7 @@ SOURCES = (
     "codex-rs/core/src/responses_headers.rs",
     "codex-rs/core/src/responses_metadata.rs",
     "codex-rs/core/src/turn_metadata.rs",
+    "codex-rs/core/src/turn_metadata/sampling_lineage.rs",
     "codex-rs/core/src/session/session.rs",
     "codex-rs/core/src/state/auto_compact_window.rs",
     "codex-rs/core/tests/suite/turn_state.rs",
@@ -37,7 +38,7 @@ SOURCES = (
 # Reviewed serde field order from codex-api/src/common.rs, not the Go tables.
 # WS includes the enum tag but not #[serde(skip)] tool_results. Legacy compact
 # uses a different, retired schema and is deliberately not part of this pin.
-ORDER_BASELINE = "rust-v0.179.0"
+ORDER_BASELINE = "rust-v0.180.0"
 ORDERS = {
     ("codexResponsesFieldOrder", "RESPONSES_ORDER"): (
         "model stream service_tier input tools tool_choice parallel_tool_calls reasoning store "

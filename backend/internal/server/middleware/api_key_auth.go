@@ -102,7 +102,11 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 
 		// ── 2. 验证 Key 存在 ─────────────────────────────────────────
 
-		apiKey, err := apiKeyService.GetByKey(c.Request.Context(), apiKeyString)
+		lookup := apiKeyService.GetByKey
+		if c.FullPath() == "/v1/mcp" || strings.HasPrefix(c.FullPath(), "/v1/mcp/") {
+			lookup = apiKeyService.GetByKeyFresh
+		}
+		apiKey, err := lookup(c.Request.Context(), apiKeyString)
 		if err != nil {
 			if errors.Is(err, service.ErrAPIKeyNotFound) {
 				recordInvalidAuthFailure(c, apiKeyService)

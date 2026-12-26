@@ -742,6 +742,21 @@ func isUnknownVideoToolRPCError(code int64, message string, data ojson.Result) b
 }
 
 func (s *mcpSession) listHasVideoViewTool(ctx context.Context) (bool, error) {
+	found, err := s.walkTools(ctx, func(tool ojson.Result) bool {
+		return strings.TrimSpace(tool.Get("name").String()) == videoViewTool
+	})
+	if errors.Is(err, errIncompleteToolCatalog) {
+		// Preserve the legacy probe's negative result on a cursor loop.
+		return false, nil
+	}
+	return found, err
+}
+
+var errIncompleteToolCatalog = errors.New("openaivideo: incomplete MCP catalog")
+
+// walkTools stops when visit returns true. A caller retaining any data must
+// copy it: the parser's strings refer to the complete (large) catalog page.
+func (s *mcpSession) walkTools(ctx context.Context, visit func(ojson.Result) bool) (bool, error) {
 	cursor := ""
 	seenCursors := make(map[string]struct{}, maxToolsListPages)
 	for page := 0; page < maxToolsListPages; page++ {
@@ -768,27 +783,27 @@ func (s *mcpSession) listHasVideoViewTool(ctx context.Context) (bool, error) {
 			return false, errors.New("openaivideo: MCP tools/list response missing tools array")
 		}
 		for _, tool := range tools.Array() {
-			if tool.IsObject() && strings.TrimSpace(tool.Get("name").String()) == videoViewTool {
+			if tool.IsObject() && visit(tool) {
 				if s.workingLease != nil {
 					s.workingLease.ClearReadBytes()
 				}
 				return true, nil
 			}
 		}
-		nextCursor := strings.TrimSpace(parsed.Get("nextCursor").String())
+		nextCursor := strings.Clone(strings.TrimSpace(parsed.Get("nextCursor").String()))
 		if s.workingLease != nil {
 			s.workingLease.ClearReadBytes()
 		}
 		if nextCursor == "" {
 			return false, nil
 		}
-		if _, dup := seenCursors[nextCursor]; dup {
-			return false, nil
+		if _, dup := seenCursors[nextCursor]; dup || len(nextCursor) > 4096 {
+			return false, errIncompleteToolCatalog
 		}
 		seenCursors[nextCursor] = struct{}{}
 		cursor = nextCursor
 	}
-	return false, nil
+	return false, errIncompleteToolCatalog
 }
 
 func rawJSONBytesNoCopy(raw string) []byte {

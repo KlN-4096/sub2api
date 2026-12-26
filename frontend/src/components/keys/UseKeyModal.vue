@@ -106,7 +106,30 @@
             class="mt-3 flex items-start gap-2 border-l-2 border-amber-400 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-800 dark:border-amber-500 dark:bg-amber-950/30 dark:text-amber-200"
           >
             <Icon name="exclamationCircle" size="sm" class="mt-0.5 flex-shrink-0" />
-            <p>{{ t('keys.useKeyModal.openai.authModeApiKeyRestartNotice') }}</p>
+            <p>{{ t(codexTools ? 'keys.useKeyModal.openai.toolKeyNotice' : 'keys.useKeyModal.openai.authModeApiKeyRestartNotice') }}</p>
+          </div>
+          <label v-if="codexAuthMode === 'api-key'" class="mt-3 flex items-center gap-2 text-xs">
+            <input v-model="codexTools" type="checkbox" data-testid="codex-tools" />
+            {{ t('keys.useKeyModal.openai.tools') }}
+          </label>
+          <div v-if="codexAuthMode === 'api-key' && codexTools" class="ml-5 mt-2 space-y-2 text-xs">
+            <label class="flex items-center gap-2">
+              <input v-model="codexLocalMedia" type="checkbox" data-testid="codex-local-media" />
+              {{ t('keys.useKeyModal.openai.localMedia') }}
+            </label>
+            <template v-if="codexLocalMedia">
+              <label class="block">
+                {{ t('keys.useKeyModal.openai.localMediaCommand') }}
+                <input
+                  v-model.trim="codexMcpCommand"
+                  data-testid="codex-mcp-command"
+                  class="input mt-1 w-full font-mono text-xs"
+                  placeholder="sub2-mcp.exe"
+                  spellcheck="false"
+                />
+              </label>
+              <p class="leading-5 text-gray-500 dark:text-dark-300">{{ t('keys.useKeyModal.openai.localMediaNotice') }}</p>
+            </template>
           </div>
         </div>
 
@@ -275,7 +298,7 @@ import Icon from '@/components/icons/Icon.vue'
 import { useClipboard } from '@/composables/useClipboard'
 import { buildCodexModelCatalogUrl, fetchCodexModelsManifest } from '@/api/codex'
 import type { GroupPlatform } from '@/types'
-import { buildCodexApiKeyAuthConfig } from '@/utils/codexAuthConfig'
+import { buildCodexApiKeyAuthConfig, codexToolKeyEnv } from '@/utils/codexAuthConfig'
 import {
   findCodexCatalogModel,
   formatCodexReasoningEffortTomlLine,
@@ -320,6 +343,14 @@ const activeTab = ref<string>('unix')
 const activeClientTab = ref<string>('claude')
 type CodexAuthMode = 'legacy' | 'api-key'
 const codexAuthMode = ref<CodexAuthMode>('api-key')
+const codexTools = ref(false)
+const codexLocalMedia = ref(false)
+const codexMcpCommand = ref('')
+watch(() => [props.show, props.platform, props.apiKey, props.baseUrl, codexAuthMode.value], () => {
+  codexTools.value = false
+  codexLocalMedia.value = false
+  codexMcpCommand.value = ''
+})
 type CodexModelManifestState = 'idle' | 'loading' | 'ready' | 'error'
 const codexModelManifestState = ref<CodexModelManifestState>('idle')
 const codexModelManifestContent = ref('')
@@ -1054,12 +1085,12 @@ ${generateCodexProviderAuthConfig(apiKey)}
 [features]
 ${codexModelCatalogMode.value === 'remote' ? 'api_key_model_discovery = true\n' : ''}${codexAuthMode.value === 'api-key' ? 'image_generation = true\n' : ''}goals = true`
 
-  return buildOpenAICodexFileConfigs(configDir, configContent, apiKey)
+  return buildOpenAICodexFileConfigs(configDir, configContent, apiKey, baseUrl)
 }
 
 function generateCodexProviderAuthConfig(apiKey: string): string {
   if (codexAuthMode.value === 'api-key') {
-    return buildCodexApiKeyAuthConfig(apiKey)
+    return buildCodexApiKeyAuthConfig(apiKey, codexTools.value)
   }
 
   return 'requires_openai_auth = true'
@@ -1068,8 +1099,26 @@ function generateCodexProviderAuthConfig(apiKey: string): string {
 function buildOpenAICodexFileConfigs(
   configDir: string,
   configContent: string,
-  apiKey: string
+  apiKey: string,
+  baseUrl: string
 ): FileConfig[] {
+  if (codexAuthMode.value === 'api-key' && codexTools.value) {
+    const autoDetect = /^https:\/\/(?:cn\.)?sub\.klno\.top\/v1\/?$/i.test(baseUrl)
+    const args = autoDetect ? ['--stdio'] : ['--stdio', '--gateway', baseUrl]
+    const transport = codexLocalMedia.value
+      ? `command = ${JSON.stringify(codexMcpCommand.value || 'sub2-mcp.exe')}
+args = ${JSON.stringify(args)}
+env_vars = ["${codexToolKeyEnv}", "CODEX_HOME"]
+startup_timeout_sec = 25
+tool_timeout_sec = 360`
+      : `url = ${JSON.stringify(`${baseUrl}/mcp`)}
+bearer_token_env_var = "${codexToolKeyEnv}"
+tool_timeout_sec = 300`
+    configContent += `
+
+[mcp_servers.sub2]
+${transport}`
+  }
   const files: FileConfig[] = [
     {
       path: `${configDir}/config.toml`,
@@ -1401,7 +1450,7 @@ ${generateCodexProviderAuthConfig(apiKey)}
 ${codexModelCatalogMode.value === 'remote' ? 'api_key_model_discovery = true\n' : ''}${codexAuthMode.value === 'api-key' ? 'image_generation = true\n' : ''}responses_websockets_v2 = true
 goals = true`
 
-  return buildOpenAICodexFileConfigs(configDir, configContent, apiKey)
+  return buildOpenAICodexFileConfigs(configDir, configContent, apiKey, baseUrl)
 }
 
 function generateOpenCodeConfig(platform: string, baseUrl: string, apiKey: string, pathLabel?: string): FileConfig {

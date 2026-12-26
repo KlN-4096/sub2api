@@ -53,7 +53,7 @@ WINDOW_NUMBER = 3
 # 探针发的 inference-call-id 原值；网关每次出站新铸 v4（原值直通即跨账号关联；真客户端
 # 每次 attempt 新铸，rollout-trace/src/inference.rs:347-349）。
 INFER_ID = "bbd9bf7b-cb3d-48e7-bdcb-1c4bba7ee0a1"
-# rust-v0.179.0 ResponsesApiRequest / ResponseCreateWsRequest。兼容旧版 instructions
+# rust-v0.180.0 ResponsesApiRequest / ResponseCreateWsRequest。兼容旧版 instructions
 # 和原有 /responses/compact；不要求客户端提供可选字段。
 RESPONSES_ORDER = ["model", "stream", "service_tier", "instructions", "input", "tools",
                    "tool_choice", "parallel_tool_calls", "reasoning", "store", "stream_options",

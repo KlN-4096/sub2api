@@ -205,6 +205,19 @@ func RegisterGatewayRoutes(
 		}
 	}
 
+	// Stateless, data-plane MCP. Keep connector payloads out of the
+	// inference request recorder and out of the management MCP router.
+	tools := r.Group("/v1/mcp", clientRequestID, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic)
+	tools.POST("", middleware.RequestBodyLimit(handler.CodexToolRequestLimit, bodyMemoryBudget), h.OpenAIGateway.CodexTools)
+	tools.POST("/files", bodyLimit, h.OpenAIGateway.CodexToolFile)
+	tools.DELETE("/files/:file_id", h.OpenAIGateway.CodexToolFile)
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		r.Handle(method, "/v1/mcp", func(c *gin.Context) {
+			c.Header("Allow", "POST")
+			c.Status(http.StatusMethodNotAllowed)
+		})
+	}
+
 	// API网关（Claude API兼容）
 	gateway := r.Group("/v1")
 	gateway.Use(groupBodyLimit)
