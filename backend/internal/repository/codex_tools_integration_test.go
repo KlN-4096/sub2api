@@ -18,19 +18,24 @@ func TestCodexToolReceipts(t *testing.T) {
 	require.NoError(t, tx.QueryRowContext(ctx, `INSERT INTO accounts(name,platform,type) VALUES ('tools','openai','oauth') RETURNING id`).Scan(&account))
 	_, err := tx.ExecContext(ctx, `INSERT INTO account_groups(account_id,group_id) VALUES ($1,$2)`, account, group)
 	require.NoError(t, err)
+	cfg := service.CodexToolGrant{AccountID: account, MemberHash: "member", Revision: uuid.NewString(),
+		Tools: []string{"sites_create_site", "sites_get_site"}}
+	require.NoError(t, repo.SetCodexToolGrants(ctx, []service.CodexToolGrant{cfg}))
+	got, err := repo.CodexToolGrants(ctx, []int64{account})
+	require.NoError(t, err)
+	require.Equal(t, cfg, got[account])
+	route, err := repo.CodexToolRoute(ctx, group)
+	require.NoError(t, err)
+	require.Zero(t, route.AccountID)
 	newGrant := func(user int64) service.CodexToolGrant {
-		g := service.CodexToolGrant{GroupID: group, AccountID: account, UserID: user, MemberHash: "member",
-			Revision: uuid.NewString(), Tools: []string{"sites_create_site", "sites_get_site"}}
+		g := cfg
+		g.GroupID, g.UserID = group, user
 		if g.UserID == 0 {
 			require.NoError(t, tx.QueryRowContext(ctx, `INSERT INTO users(email,password_hash) VALUES ($1,'test') RETURNING id`,
 				uuid.NewString()+"@example.com").Scan(&g.UserID))
 		}
 		require.NoError(t, tx.QueryRowContext(ctx, `INSERT INTO api_keys(user_id,key,name,group_id) VALUES ($1,$2,'tools',$3) RETURNING id`,
 			g.UserID, uuid.NewString(), group).Scan(&g.KeyID))
-		require.NoError(t, repo.SetCodexToolGrant(ctx, g))
-		got, err := repo.CodexToolGrant(ctx, g.KeyID)
-		require.NoError(t, err)
-		require.Equal(t, &g, got)
 		return g
 	}
 	alice, bob := newGrant(0), newGrant(0)
@@ -50,23 +55,67 @@ func TestCodexToolReceipts(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, owned, len(list) == 1)
 	}
-	calls, err := repo.RecentCodexToolCalls(ctx, bob.KeyID)
+	calls, err := repo.RecentCodexToolCalls(ctx, account)
 	require.NoError(t, err)
-	require.Len(t, calls, 1)
+	require.Len(t, calls, 2)
+	require.Equal(t, bob.KeyID, calls[0].KeyID)
 	require.Equal(t, "unverified", calls[0].Status)
 	id, err := repo.StartCodexToolCall(ctx, alice, "sites_get_site")
 	require.NoError(t, err)
 	require.NoError(t, repo.FinishCodexToolCall(ctx, alice, id, "denied", nil))
 	require.Error(t, repo.FinishCodexToolCall(ctx, alice, id, "ok", nil))
-	old := alice
-	alice.Revision = uuid.NewString()
-	require.NoError(t, repo.SetCodexToolGrant(ctx, alice))
-	_, err = repo.StartCodexToolCall(ctx, old, "sites_get_site")
-	require.ErrorIs(t, err, service.ErrCodexToolDenied)
-	require.NoError(t, repo.SetCodexToolGrant(ctx, service.CodexToolGrant{KeyID: alice.KeyID}))
-	g, err := repo.CodexToolGrant(ctx, alice.KeyID)
+	route.AccountID, route.MemberHash, route.Revision = account, "member", uuid.NewString()
+	require.NoError(t, repo.SetCodexToolRoute(ctx, group, route))
+	pin, err := repo.CodexToolRoute(ctx, group)
 	require.NoError(t, err)
-	require.Nil(t, g)
+	require.Equal(t, route, pin)
 	_, err = repo.StartCodexToolCall(ctx, alice, "sites_get_site")
 	require.ErrorIs(t, err, service.ErrCodexToolDenied)
+	alice.PinRevision = pin.Revision
+	_, err = repo.StartCodexToolCall(ctx, alice, "sites_get_site")
+	require.NoError(t, err)
+	cfg.Revision, cfg.Tools = uuid.NewString(), []string{}
+	require.NoError(t, repo.SetCodexToolGrants(ctx, []service.CodexToolGrant{cfg}))
+	got, err = repo.CodexToolGrants(ctx, []int64{account})
+	require.NoError(t, err)
+	require.Contains(t, got, account)
+	require.Empty(t, got[account].Tools)
+	_, err = repo.StartCodexToolCall(ctx, alice, "sites_get_site")
+	require.ErrorIs(t, err, service.ErrCodexToolDenied)
+	require.ErrorIs(t, repo.SetCodexToolRoute(ctx, group, route), service.ErrCodexToolDenied)
+	require.NoError(t, repo.SetCodexToolRoute(ctx, group, service.CodexToolRoute{}))
+}
+
+func TestCodexToolNewAccountDefaults(t *testing.T) {
+	ctx, tx := t.Context(), testEntTx(t)
+	repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+	a := service.Account{
+		Name: "new direct account", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Status: service.StatusActive, Schedulable: true, Concurrency: 1,
+		Credentials: map[string]any{"chatgpt_account_id": "acct-1", "chatgpt_user_id": "user-1", "access_token": "fixture"},
+	}
+	b, other := a, a
+	other.Type = service.AccountTypeAPIKey
+	require.NoError(t, repo.Create(ctx, &a))
+	require.NoError(t, repo.CreateWithAccountGroups(ctx, &b, nil))
+	require.NoError(t, repo.Create(ctx, &other))
+	ids := []int64{a.ID, b.ID, other.ID}
+	initial, err := repo.CodexToolGrants(ctx, ids)
+	require.NoError(t, err)
+	require.Len(t, initial, 2)
+	require.NotContains(t, initial, other.ID)
+	require.Len(t, initial[a.ID].Tools, 15)
+	require.Equal(t, initial[a.ID].Tools, initial[b.ID].Tools)
+	require.NotEqual(t, initial[a.ID].Revision, initial[b.ID].Revision)
+	var batch []service.CodexToolGrant
+	for _, g := range initial {
+		g.Tools, g.Revision = []string{"sites_get_site"}, uuid.NewString()
+		batch = append(batch, g)
+	}
+	require.NoError(t, repo.SetCodexToolGrants(ctx, batch))
+	saved, err := repo.CodexToolGrants(ctx, ids)
+	require.NoError(t, err)
+	for _, g := range batch {
+		require.Equal(t, g, saved[g.AccountID])
+	}
 }

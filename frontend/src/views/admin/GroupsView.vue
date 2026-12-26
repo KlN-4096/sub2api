@@ -412,6 +412,15 @@
                 </span>
               </button>
               <button
+                v-if="row.platform === 'openai' && row.status === 'active'"
+                data-testid="group-codex-tools"
+                @click="codexToolGroup = row"
+                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700"
+              >
+                <Icon name="sparkles" size="sm" />
+                <span class="whitespace-nowrap text-xs">{{ t("admin.accounts.codexTools.route") }}</span>
+              </button>
+              <button
                 v-if="!authStore.isSimpleMode && row.platform === 'composite'"
                 data-testid="group-composite-routes"
                 @click="handleCompositeRoutes(row)"
@@ -4212,6 +4221,11 @@
     </BaseDialog>
 
     <!-- Group Rate Multipliers Modal -->
+    <CodexToolRouteModal
+      v-if="codexToolGroup"
+      :group="codexToolGroup"
+      @close="codexToolGroup = null"
+    />
     <GroupRateMultipliersModal
       :show="showRateMultipliersModal"
       :group="rateMultipliersGroup"
@@ -4268,6 +4282,7 @@ import { platformLabel } from "@/utils/platformColors";
 import Icon from "@/components/icons/Icon.vue";
 import GroupI18nField from "@/components/admin/group/GroupI18nField.vue";
 import GroupRateMultipliersModal from "@/components/admin/group/GroupRateMultipliersModal.vue";
+import CodexToolRouteModal from "@/components/admin/group/CodexToolRouteModal.vue";
 import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesModal.vue";
 import GroupCapacityBadge from "@/components/common/GroupCapacityBadge.vue";
 import ReasoningEffortPolicyFields from "@/components/admin/group/ReasoningEffortPolicyFields.vue";
@@ -4813,6 +4828,7 @@ const deletingGroup = ref<AdminGroup | null>(null);
 const duplicatingGroupIds = reactive(new Set<number>());
 const showRateMultipliersModal = ref(false);
 const rateMultipliersGroup = ref<AdminGroup | null>(null);
+const codexToolGroup = ref<AdminGroup | null>(null);
 const showRPMOverridesModal = ref(false);
 const rpmOverridesGroup = ref<AdminGroup | null>(null);
 const sortableGroups = ref<AdminGroup[]>([]);

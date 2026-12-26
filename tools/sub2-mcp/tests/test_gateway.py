@@ -189,6 +189,40 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(KEY, reply.model_dump_json())
         return reply
 
+    async def test_turn_is_per_call_and_never_a_tool_argument(self):
+        def turn(thread, number):
+            ctx = approval()
+            ctx.meta = types.RequestParams.Meta(**{
+                "x-codex-turn-metadata": {"thread_id": thread, "turn_id": number, "extra": "PRIVATE"},
+                "callId": "PRIVATE",
+            })
+            return ctx
+
+        self.assertNotIn("x-sub2-turn-id", self.received[0].headers)
+        await asyncio.gather(
+            self.bridge.call(turn("first", "t1"), "sites_create_site", {"title": "A"}),
+            self.bridge.call(turn("second", "t2"), "sites_create_site", {"title": "B"}),
+        )
+        routed = {}
+        for req in self.received[1:]:
+            params = json.loads(req.content)["params"]
+            self.assertNotIn("_meta", params)
+            self.assertNotIn("PRIVATE", str(req.headers))
+            routed[params["arguments"]["title"]] = (req.headers["x-sub2-thread-id"], req.headers["x-sub2-turn-id"])
+        self.assertEqual(routed, {"A": ("first", "t1"), "B": ("second", "t2")})
+        reply = await self.bridge.call(turn("first", "t3"), "video_view", self.request)
+        self.assertFalse(reply.isError)
+        self.assertEqual([r.url.path for r in self.received[-2:]], ["/v1/mcp/files", "/v1/mcp"])
+        for req in self.received[-2:]:
+            self.assertEqual(req.headers["x-sub2-thread-id"], "first")
+            self.assertEqual(req.headers["x-sub2-turn-id"], "t3")
+        self.status = 409
+        reply = await self.bridge.call(turn("first", "bad\r\nHeader: x"), "sites_create_site", {"title": "C"})
+        self.assertTrue(reply.isError)
+        self.assertIn("No matching Codex turn", reply.content[0].text)
+        self.assertNotIn("x-sub2-turn-id", self.received[-1].headers)
+        self.assertEqual(len(self.received), 6)
+
     async def test_one_entry_local_first(self):
         self.assertIn("get_metadata", self.listed)
         self.assertIn("sites_get_site", self.listed)

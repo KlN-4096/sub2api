@@ -171,7 +171,7 @@ export default {
         authModeDescription: '配置默认启用实时联网搜索；API Key 模式支持 Codex 原生生图，旧版客户端可选择兼容模式。',
         authModeLegacy: '兼容模式',
         authModeApiKey: 'API Key 模式（推荐）',
-        tools: '接入网关 Codex 工具（MCP，需管理员给此 Key 授权）',
+        tools: '接入网关 Codex 工具（MCP，默认跟随对话，需上游账号已启用）',
         localMedia: '合并本地音视频（Windows x64，需先解压 Sub2 MCP）',
         localMediaCommand: 'sub2-mcp.exe 完整路径（已加入 PATH 可留空）',
         localMediaNotice: '用这一个配置替换旧的 local_media 和 sub2。默认本地解码，只把选中的画面和声音放进对话。明确选择官方视频模式并批准后才上传整个视频。',

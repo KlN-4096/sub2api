@@ -212,6 +212,37 @@ func startPassthroughLifecycleServerWithHooks(
 	return server, serverErr
 }
 
+func TestCodexToolPassthroughUsesOriginalFrames(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := newStagedPassthroughConn()
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	turns := make(chan CodexToolTurn, 2)
+	server, _ := startPassthroughLifecycleServerWithHooks(t, t.Context(), svc, passthroughLifecycleAccount(),
+		func(*gin.Context) *OpenAIWSIngressHooks {
+			return &OpenAIWSIngressHooks{BindToolTurn: func(_ int, raw []byte) { turns <- CodexToolIngressTurn(raw, "") }}
+		})
+	defer server.Close()
+	first := `{"type":"response.create","model":"gpt-5.1","client_metadata":{"thread_id":"client","turn_id":"first"}}`
+	client := dialPassthroughLifecycleClientWithPayload(t, server, first)
+	defer func() { _ = client.CloseNow() }()
+	for _, name := range []string{"first", "second"} {
+		if name == "second" {
+			next := strings.Replace(first, "first", "second", 1)
+			require.NoError(t, client.Write(t.Context(), coderws.MessageText, []byte(next)))
+		}
+		requirePassthroughUpstreamWrite(t, upstream, time.Second)
+		select {
+		case turn := <-turns:
+			require.Equal(t, CodexToolTurn{"client", name}, turn)
+		default:
+			t.Fatal("expected tool binding before the upstream write")
+		}
+		upstream.Send(fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_%s","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`, name))
+		_, err := readPassthroughLifecycleFrame(t, client, time.Second)
+		require.NoError(t, err)
+	}
+}
+
 func TestPassthroughLifecycle_LaterTurnPreOutputRateLimitRequestsReconnect(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	controlCtx, cancelControl := context.WithCancelCause(context.Background())

@@ -171,7 +171,7 @@ export default {
         authModeDescription: 'The configuration enables live web search. API Key mode supports native Codex image generation by default. Choose compatibility mode for older clients.',
         authModeLegacy: 'Compatibility mode',
         authModeApiKey: 'API Key Mode (recommended)',
-        tools: 'Connect gateway Codex tools (MCP, requires an admin grant for this key)',
+        tools: 'Connect gateway Codex tools (MCP, follows the conversation by default; requires an enabled upstream)',
         localMedia: 'Include local video and audio (Windows x64, extract Sub2 MCP first)',
         localMediaCommand: 'Full path to sub2-mcp.exe (leave blank if on PATH)',
         localMediaNotice: 'Replace the old local_media and sub2 entries with this one. Local decoding sends only selected frames and audio to the conversation. Official video mode uploads the entire file only after your approval.',

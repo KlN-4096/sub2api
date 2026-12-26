@@ -11,37 +11,80 @@ import (
 
 var _ service.CodexToolRepository = (*accountRepository)(nil)
 
-func (r *accountRepository) CodexToolGrant(ctx context.Context, keyID int64) (*service.CodexToolGrant, error) {
-	rows, err := r.sql.QueryContext(ctx, `SELECT user_id, group_id, account_id, member_hash, tools, revision
-		FROM codex_tool_grants WHERE api_key_id=$1`, keyID)
+func (r *accountRepository) CodexToolGrants(ctx context.Context, ids []int64) (map[int64]service.CodexToolGrant, error) {
+	rows, err := r.sql.QueryContext(ctx, `SELECT account_id, member_hash, tools, revision
+		FROM codex_tool_account_settings WHERE account_id=ANY($1)`, pq.Array(ids))
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	if !rows.Next() {
-		return nil, rows.Err()
+	out := make(map[int64]service.CodexToolGrant, len(ids))
+	for rows.Next() {
+		var g service.CodexToolGrant
+		if err := rows.Scan(&g.AccountID, &g.MemberHash, pq.Array(&g.Tools), &g.Revision); err != nil {
+			return nil, err
+		}
+		out[g.AccountID] = g
 	}
-	g := &service.CodexToolGrant{KeyID: keyID}
-	if err := rows.Scan(&g.UserID, &g.GroupID, &g.AccountID, &g.MemberHash, pq.Array(&g.Tools), &g.Revision); err != nil {
-		return nil, err
-	}
-	return g, rows.Close()
+	return out, rows.Err()
 }
 
-func (r *accountRepository) SetCodexToolGrant(ctx context.Context, g service.CodexToolGrant) error {
-	if len(g.Tools) == 0 {
-		_, err := r.sql.ExecContext(ctx, `DELETE FROM codex_tool_grants WHERE api_key_id=$1`, g.KeyID)
+func (r *accountRepository) SetCodexToolGrants(ctx context.Context, grants []service.CodexToolGrant) error {
+	return saveCodexToolGrants(ctx, r.sql, grants)
+}
+
+// A batch replaces the same selection on every included account, atomically.
+func saveCodexToolGrants(ctx context.Context, db sqlExecutor, grants []service.CodexToolGrant) error {
+	if len(grants) == 0 {
+		return service.ErrCodexToolDenied
+	}
+	ids := make([]int64, len(grants))
+	members, revisions := make([]string, len(grants)), make([]string, len(grants))
+	for i, g := range grants {
+		ids[i], members[i], revisions[i] = g.AccountID, g.MemberHash, g.Revision
+	}
+	_, err := db.ExecContext(ctx, `INSERT INTO codex_tool_account_settings(account_id, member_hash, revision, tools)
+		SELECT account_id, member_hash, revision, $4::text[]
+		FROM unnest($1::bigint[], $2::text[], $3::uuid[]) AS p(account_id, member_hash, revision)
+		ORDER BY account_id
+		ON CONFLICT (account_id) DO UPDATE SET member_hash=excluded.member_hash,
+		tools=excluded.tools, revision=excluded.revision, updated_at=now()`,
+		pq.Array(ids), pq.Array(members), pq.Array(revisions), pq.Array(grants[0].Tools))
+	return err
+}
+
+func (r *accountRepository) CodexToolRoute(ctx context.Context, groupID int64) (service.CodexToolRoute, error) {
+	var route service.CodexToolRoute
+	rows, err := r.sql.QueryContext(ctx, `SELECT g.require_privacy_set, COALESCE(p.account_id,0),
+		COALESCE(p.member_hash,''), COALESCE(p.revision::text,'')
+		FROM groups g LEFT JOIN codex_tool_group_pins p ON p.group_id=g.id
+		WHERE g.id=$1 AND g.deleted_at IS NULL AND g.platform='openai' AND g.status='active'`, groupID)
+	if err != nil {
+		return route, err
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return route, err
+		}
+		return route, service.ErrCodexToolDenied
+	}
+	err = rows.Scan(&route.RequirePrivacy, &route.AccountID, &route.MemberHash, &route.Revision)
+	return route, err
+}
+
+func (r *accountRepository) SetCodexToolRoute(ctx context.Context, groupID int64, route service.CodexToolRoute) error {
+	if route.AccountID == 0 {
+		_, err := r.sql.ExecContext(ctx, `DELETE FROM codex_tool_group_pins WHERE group_id=$1`, groupID)
 		return err
 	}
-	result, err := r.sql.ExecContext(ctx, `INSERT INTO codex_tool_grants
-		(api_key_id, user_id, group_id, account_id, member_hash, tools, revision)
-		SELECT k.id, k.user_id, k.group_id, $4, $5, $6, $7 FROM api_keys k
-		WHERE k.id=$1 AND k.user_id=$2 AND k.group_id=$3 AND k.deleted_at IS NULL
-		AND EXISTS (SELECT 1 FROM account_groups WHERE group_id=k.group_id AND account_id=$4)
-		ON CONFLICT (api_key_id) DO UPDATE SET user_id=excluded.user_id, group_id=excluded.group_id,
-		account_id=excluded.account_id, member_hash=excluded.member_hash, tools=excluded.tools,
-		revision=excluded.revision, updated_at=now()`,
-		g.KeyID, g.UserID, g.GroupID, g.AccountID, g.MemberHash, pq.Array(g.Tools), g.Revision)
+	result, err := r.sql.ExecContext(ctx, `INSERT INTO codex_tool_group_pins(group_id, account_id, member_hash, revision)
+		SELECT ag.group_id, ag.account_id, s.member_hash, $4 FROM account_groups ag
+		JOIN codex_tool_account_settings s ON s.account_id=ag.account_id
+		WHERE ag.group_id=$1 AND ag.account_id=$2 AND s.member_hash=$3 AND cardinality(s.tools)>0
+		ON CONFLICT (group_id) DO UPDATE SET account_id=excluded.account_id,
+		member_hash=excluded.member_hash, revision=excluded.revision, updated_at=now()`,
+		groupID, route.AccountID, route.MemberHash, route.Revision)
 	if err != nil {
 		return err
 	}
@@ -94,10 +137,15 @@ func (r *accountRepository) ListCodexToolResources(ctx context.Context, g servic
 func (r *accountRepository) StartCodexToolCall(ctx context.Context, g service.CodexToolGrant, name string) (int64, error) {
 	rows, err := r.sql.QueryContext(ctx, `INSERT INTO codex_tool_calls
 		(user_id, api_key_id, account_id, tool_name, status)
-		SELECT g.user_id, g.api_key_id, g.account_id, $3, 'started'
-		FROM codex_tool_grants g JOIN api_keys k ON k.id=g.api_key_id
-		WHERE g.api_key_id=$1 AND g.revision=$2 AND k.group_id=g.group_id
-		  AND k.user_id=g.user_id AND k.deleted_at IS NULL RETURNING id`, g.KeyID, g.Revision, name)
+		SELECT k.user_id, k.id, s.account_id, $7, 'started'
+		FROM api_keys k JOIN account_groups ag ON ag.group_id=k.group_id
+		JOIN codex_tool_account_settings s ON s.account_id=ag.account_id
+		LEFT JOIN codex_tool_group_pins p ON p.group_id=k.group_id
+		WHERE k.id=$1 AND k.user_id=$2 AND k.group_id=$3 AND k.deleted_at IS NULL AND k.status='active'
+		  AND s.account_id=$4 AND s.member_hash=$5 AND s.revision=$6 AND cardinality(s.tools)>0
+		  AND COALESCE(p.revision::text,'')=$8
+		  AND (p.group_id IS NULL OR (p.account_id=s.account_id AND p.member_hash=s.member_hash))
+		RETURNING id`, g.KeyID, g.UserID, g.GroupID, g.AccountID, g.MemberHash, g.Revision, name, g.PinRevision)
 	if err != nil {
 		return 0, err
 	}
@@ -154,9 +202,9 @@ func (r *accountRepository) FinishCodexToolCall(ctx context.Context, g service.C
 	return rows.Close()
 }
 
-func (r *accountRepository) RecentCodexToolCalls(ctx context.Context, keyID int64) ([]service.CodexToolCall, error) {
-	rows, err := r.sql.QueryContext(ctx, `SELECT user_id, account_id, tool_name, status, created_at
-		FROM codex_tool_calls WHERE api_key_id=$1 ORDER BY id DESC LIMIT 20`, keyID)
+func (r *accountRepository) RecentCodexToolCalls(ctx context.Context, accountID int64) ([]service.CodexToolCall, error) {
+	rows, err := r.sql.QueryContext(ctx, `SELECT user_id, api_key_id, account_id, tool_name, status, created_at
+		FROM codex_tool_calls WHERE account_id=$1 ORDER BY id DESC LIMIT 20`, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +212,7 @@ func (r *accountRepository) RecentCodexToolCalls(ctx context.Context, keyID int6
 	out := []service.CodexToolCall{}
 	for rows.Next() {
 		var call service.CodexToolCall
-		if err := rows.Scan(&call.UserID, &call.AccountID, &call.Tool, &call.Status, &call.CreatedAt); err != nil {
+		if err := rows.Scan(&call.UserID, &call.KeyID, &call.AccountID, &call.Tool, &call.Status, &call.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, call)

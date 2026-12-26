@@ -10,6 +10,17 @@ vi.mock('vue-i18n', () => ({
 }))
 
 describe('AccountBulkActionsBar', () => {
+  it('opens the tool selection for selected accounts only', async () => {
+    const wrapper = mount(AccountBulkActionsBar, {
+      props: { selectedIds: [], totalResults: 10, selectingAll: false, allResultsSelected: false }
+    })
+    const button = () => wrapper.findAll('button').find(item => item.text() === 'admin.accounts.codexTools.title')
+    expect(button()).toBeUndefined()
+    await wrapper.setProps({ selectedIds: [2, 8] })
+    await button()!.trigger('click')
+    expect(wrapper.emitted('codex-tools')).toHaveLength(1)
+  })
+
   it('allows selecting all results before any row is selected', async () => {
     const wrapper = mount(AccountBulkActionsBar, {
       props: {

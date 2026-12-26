@@ -740,6 +740,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	// Generate session hash (header first; fallback to prompt_cache_key)
 	sessionHash := h.gatewayService.GenerateSessionHash(c, sessionHashBody)
+	var toolTurn service.CodexToolTurn
+	if !legacyCompact && !nativeV2 {
+		toolTurn = service.CodexToolIngressTurn(sessionHashBody, c.GetHeader("X-Codex-Turn-Metadata"))
+	}
 	if h.rejectIfCyberSessionBlocked(c, apiKey, sessionHashBody, reqModel, cyberBlockFormatResponses) {
 		return
 	}
@@ -1145,6 +1149,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				defer workingLease.ReleaseAll()
 				forwardCtx = openaivideo.WithWorkingLease(forwardCtx, workingLease)
 			}
+			h.gatewayService.BindCodexToolTurn(forwardCtx, apiKey, account, toolTurn)
 			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
 		}()
 		if videoSlotErr != nil {
@@ -3670,6 +3675,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	wsAttemptMessage := firstMessage
+	toolHandshake := c.GetHeader("X-Codex-Turn-Metadata")
 	waitForWSSameAccountRetry := func(account *service.Account, failoverErr *service.UpstreamFailoverError) bool {
 		if account == nil || failoverErr == nil {
 			return false
@@ -3993,6 +3999,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			MaxReasoningEffortOverLimit: maxReasoningEffortOverLimit,
 			ReasoningEffortMappings:     reasoningEffortMappings,
 			TurnStarted:                 recordTurnStart,
+			BindToolTurn: func(turn int, raw []byte) {
+				header := ""
+				if turn == 1 {
+					header = toolHandshake
+				}
+				h.gatewayService.BindCodexToolTurn(wsAttemptCtx, apiKey, account, service.CodexToolIngressTurn(raw, header))
+			},
 			BeforeRequest: func(turn int, payload []byte, originalModel string) error {
 				c.Set(securityAuditWSTurnContextKey, turn)
 				service.BeginOpsStreamTurn(c, turn)
@@ -4301,6 +4314,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				wsAttemptMessage = nextAttemptMessage
 				if retryCurrentTurn {
+					// A later frame is now turn 1 of the new attempt, not of
+					// the connection. Never attach the initial turn's metadata.
+					toolHandshake = ""
 					previousResponseID = ""
 					retryModPayload := retryPayload
 					if len(retryModPayload) == 0 {

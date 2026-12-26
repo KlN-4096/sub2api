@@ -15,6 +15,7 @@ import (
 )
 
 const stickySessionPrefix = "sticky_session:"
+const codexToolTurnPrefix = "codex_tool_turn:"
 const openAIResponsesSessionWindowPrefix = "openai_responses_session_window:"
 const liveCallPrefix = "live:call:"
 
@@ -24,6 +25,18 @@ type gatewayCache struct {
 
 func NewGatewayCache(rdb *redis.Client) service.GatewayCache {
 	return &gatewayCache{rdb: rdb}
+}
+
+func (c *gatewayCache) StoreCodexToolTurn(ctx context.Context, key, value string, ttl time.Duration) error {
+	return c.rdb.Set(ctx, codexToolTurnPrefix+key, value, ttl).Err()
+}
+
+func (c *gatewayCache) GetCodexToolTurn(ctx context.Context, key string) (string, error) {
+	value, err := c.rdb.Get(ctx, codexToolTurnPrefix+key).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", nil
+	}
+	return value, err
 }
 
 // buildSessionKey 构建 session key，包含 groupID 实现分组隔离
