@@ -50,6 +50,7 @@ class CodexProtocolTests(unittest.TestCase):
 
     def test_newer_stable_compares_only_reviewed_sources(self):
         self.assertIn("codex-rs/protocol/src/turn_input.rs", protocol.SOURCES)
+        self.assertIn("codex-rs/core/src/turn_metadata/sampling_lineage.rs", protocol.SOURCES)
         refs = self.refs + ref("rust-v1.9.0", "b" * 40) + ref("rust-v1.10.0", "c" * 40)
         replies = [refs, "", "", protocol.BASE_COMMIT, "c" * 40, ""]
         with patch.object(protocol, "git", side_effect=replies) as git:

@@ -47,6 +47,31 @@ func wireProfileTestBody(t *testing.T) []byte {
 	return body
 }
 
+// rust-v0.180.0 responses_metadata.rs: these fields are optional and body-only.
+const (
+	wireSamplingID = "57c72500-7dee-4361-86cb-ff5bb100ee6e"
+	wirePreviousID = "resp_11111111111111111111111111111111"
+)
+
+func withSamplingLineage(t *testing.T, metadata string) string {
+	t.Helper()
+	raw, err := sjson.Set(metadata, "sampling_request_id", wireSamplingID)
+	require.NoError(t, err)
+	raw, err = sjson.Set(raw, "predecessor_response_ids", []string{wirePreviousID})
+	require.NoError(t, err)
+	return raw
+}
+
+func requireSamplingLineage(t *testing.T, headers http.Header, body []byte) {
+	t.Helper()
+	header := gjson.Parse(headers.Get(openAIWSTurnMetadataHeader))
+	require.False(t, header.Get("sampling_request_id").Exists())
+	require.False(t, header.Get("predecessor_response_ids").Exists())
+	metadata := gjson.Parse(gjson.GetBytes(body, "client_metadata."+openAIWSTurnMetadataHeader).String())
+	require.Equal(t, wireSamplingID, metadata.Get("sampling_request_id").String())
+	require.Equal(t, []any{wirePreviousID}, metadata.Get("predecessor_response_ids").Value())
+}
+
 func TestCodexDeviceWireProfileHTTP(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		for _, passthrough := range []bool{false, true} {
@@ -63,7 +88,7 @@ func TestCodexDeviceWireProfileHTTP(t *testing.T) {
 				body := wireProfileTestBody(t)
 				fullMetadata, err := sjson.Set(convTestTurnMetadata(), "tool_namespaces_info", []string{"offline-tool"})
 				require.NoError(t, err)
-				body, err = sjson.SetBytes(body, "client_metadata.x-codex-turn-metadata", fullMetadata)
+				body, err = sjson.SetBytes(body, "client_metadata.x-codex-turn-metadata", withSamplingLineage(t, fullMetadata))
 				require.NoError(t, err)
 				c := newConvTestContext(t, body)
 				c.Request.Header.Set("x-codex-turn-metadata", fullMetadata)
@@ -75,6 +100,7 @@ func TestCodexDeviceWireProfileHTTP(t *testing.T) {
 				wantInstall := resolveConvergedInstallationID(account, testCodexFingerprintSeed)
 				require.Equal(t, wantInstall, gjson.GetBytes(up.lastBody, "client_metadata.x-codex-installation-id").String())
 				bodyMetadata := gjson.GetBytes(up.lastBody, "client_metadata.x-codex-turn-metadata").String()
+				requireSamplingLineage(t, up.lastReq.Header, up.lastBody)
 				require.True(t, gjson.Get(bodyMetadata, "tool_namespaces_info").Exists())
 				require.Equal(t, resolveCodexOutboundIdentity("").version, up.lastReq.Header.Get("version"),
 					"version 是 provider 头（model-provider-info/src/lib.rs:397），钉到规范身份")

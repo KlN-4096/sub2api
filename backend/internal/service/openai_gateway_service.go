@@ -535,6 +535,7 @@ type OpenAIGatewayService struct {
 	openaiAccountStats             *openAIAccountRuntimeStats
 	openaiModelTransient           *openAIAccountModelTransientState
 	openaiVideoStore               *openaivideo.Store
+	codexAppCatalogs               codexAppCatalogCache
 	openaiVideoOptInCache          openAIVideoGroupOptInCache
 	openaiVideoToolSupportCache    openAIVideoToolSupportCache
 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit

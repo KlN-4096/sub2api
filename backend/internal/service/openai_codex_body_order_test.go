@@ -13,7 +13,7 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// Responses / WS 对照 rust-v0.179.0；旧客户端的 instructions 仍放在 input 前。
+// Responses / WS 对照 rust-v0.180.0；旧客户端的 instructions 仍放在 input 前。
 var (
 	codexWantResponsesOrder = []string{ // ResponsesApiRequest
 		"model", "stream", "service_tier", "instructions", "input", "tools", "tool_choice",

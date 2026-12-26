@@ -67,8 +67,8 @@ var (
 )
 
 // OwnerHash identifies the authenticated caller who staged a video file.
-// File ownership is isolated per API key (keyHash), while userHash aggregates
-// staging quotas across all API keys belonging to the same user.
+// Responses files are isolated per key; connector files are isolated per
+// user/account/member. Both namespaces share the same per-user quotas.
 type OwnerHash struct {
 	keyHash  [sha256.Size]byte
 	userHash [sha256.Size]byte
@@ -83,6 +83,10 @@ func (o OwnerHash) matches(other OwnerHash) bool {
 // the authenticated user ID, API key ID, and API key secret. It fails closed if
 // any component is missing.
 func DeriveOwnerHash(userID, apiKeyID int64, apiKey string) (OwnerHash, bool) {
+	return deriveMediaOwner("sub2api-openai-video-owner-v1", userID, apiKeyID, apiKey)
+}
+
+func deriveMediaOwner(namespace string, userID, apiKeyID int64, apiKey string) (OwnerHash, bool) {
 	var owner OwnerHash
 	if userID <= 0 || apiKeyID <= 0 || strings.TrimSpace(apiKey) == "" {
 		return owner, false
@@ -91,7 +95,7 @@ func DeriveOwnerHash(userID, apiKeyID int64, apiKey string) (OwnerHash, bool) {
 	keyIDPart := strconv.FormatInt(apiKeyID, 10)
 	h := sha256.New()
 	var n [8]byte
-	for _, part := range []string{"sub2api-openai-video-owner-v1", userPart, keyIDPart, apiKey} {
+	for _, part := range []string{namespace, userPart, keyIDPart, apiKey} {
 		binary.BigEndian.PutUint64(n[:], uint64(len(part)))
 		_, _ = h.Write(n[:])
 		_, _ = h.Write([]byte(part))
@@ -153,6 +157,8 @@ type storedFile struct {
 	expires  time.Time
 	refs     int
 	removed  bool
+	appVideo *appVideoRef
+	appPages []appPage
 }
 
 // NewStore returns a Store with the default staging limits.
@@ -566,6 +572,10 @@ func (s *Store) SetUploadTimeout(d time.Duration) {
 
 // Upload handles POST /v1/files (multipart/form-data: file + purpose=user_data).
 func (s *Store) Upload(c *gin.Context, owner OwnerHash, hasOwner bool) {
+	s.upload(c, owner, hasOwner, false)
+}
+
+func (s *Store) upload(c *gin.Context, owner OwnerHash, hasOwner, videoOnly bool) {
 	if s == nil {
 		RejectUnread(c)
 		writeFileError(c, http.StatusServiceUnavailable, "server_error", "video_storage_full", "", "Temporary video storage is unavailable")
@@ -637,6 +647,10 @@ func (s *Store) Upload(c *gin.Context, owner OwnerHash, hasOwner bool) {
 	media, formatErr := detectMedia(data)
 	if formatErr != nil {
 		writeFileError(c, http.StatusBadRequest, "invalid_request_error", "invalid_file_format", "file", formatErr.Error())
+		return
+	}
+	if videoOnly && media.audioMIME != "" {
+		writeFileError(c, http.StatusBadRequest, "invalid_request_error", "invalid_file_format", "file", "Expected MP4 or WebM video")
 		return
 	}
 	if media.audioMIME != "" && len(data) > maxStagedAudioBytes {
@@ -1078,15 +1092,19 @@ func (s *Store) HasFile(owner OwnerHash, hasOwner bool, id string) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.liveFileLocked(owner, id) != nil
+}
+
+func (s *Store) liveFileLocked(owner OwnerHash, id string) *storedFile {
 	entry := s.files[id]
 	if entry == nil || !entry.owner.matches(owner) {
-		return false
+		return nil
 	}
 	if !s.now().Before(entry.expires) {
 		s.removeLocked(id)
-		return false
+		return nil
 	}
-	return true
+	return entry
 }
 
 // Lookup returns the bytes of a live file owned by the caller without holding a

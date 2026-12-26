@@ -5,12 +5,14 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 
 import codex_protocol
 from deploy import sha
@@ -20,6 +22,7 @@ REPO = "KlN-4096/sub2api"
 BRANCH = "refs/heads/klno"
 HOSTS = {"lan": "31.108", "byte": "bytevirt"}
 SSH = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes"]
+MCP_ARCHIVE = re.compile(r"sub2-mcp-\d+\.\d+\.\d+-windows-x64\.zip")
 
 
 def require(condition, message):
@@ -63,6 +66,36 @@ def release_archives(version):
              "darwin_arm64.tar.gz", "windows_amd64.zip")]
 
 
+def release_files(manifest):
+    names = release_archives(manifest["version"])
+    if "mcp" in manifest:
+        name = manifest["mcp"]
+        require(MCP_ARCHIVE.fullmatch(name), "invalid MCP asset name")
+        names.append(name)
+    return names
+
+
+def check_mcp(bundle, snapshot):
+    # Only attach a separately checked Windows build of this commit's MCP.
+    # Do not run the binary or extract files from the supplied ZIP.
+    with tarfile.open(snapshot) as src, zipfile.ZipFile(bundle) as package:
+        prefix = "tools/sub2-mcp/"
+        sources = {f.name.removeprefix(prefix): src.extractfile(f).read() for f in src
+                   if f.isfile() and f.name.startswith(prefix) and f.name != prefix + ".gitignore"}
+        version = re.search(rb'^VERSION = "(\d+\.\d+\.\d+)"$', sources["sub2_mcp.py"], re.M)
+        require(version and bundle.name == f"sub2-mcp-{version[1].decode()}-windows-x64.zip",
+                "MCP version does not match source")
+        names = package.namelist()
+        require(len(names) == len({n.casefold() for n in names}) and
+                all(n.startswith("sub2-mcp/") and ".." not in n.split("/") and "\\" not in n for n in names),
+                "invalid MCP archive paths")
+        require(package.getinfo("sub2-mcp/sub2-mcp.exe").file_size > 0 and package.testzip() is None,
+                "invalid MCP package")
+        for name, expected in sources.items():
+            path = name if name == "README.md" or name.startswith("licenses/") else "src/" + name
+            require(package.read("sub2-mcp/" + path) == expected, "MCP source mismatch: " + name)
+
+
 def checksums(digests):
     return "".join(f"{digest}  {name}\n" for name, digest in sorted(digests.items()))
 
@@ -82,10 +115,15 @@ def migration_inventory(snapshot):
     return result, rules
 
 
-def build(commit, version, out):
+def build(commit, version, out, mcp=None):
     require(read("docker", "info", "--format", "{{.OSType}}") == "linux", "start Docker in Linux mode")
     snapshot = out / "source.tar"
     run("git", "-c", "core.autocrlf=false", "archive", "--format=tar", "--output=" + str(snapshot), commit)
+    if mcp:
+        require(MCP_ARCHIVE.fullmatch(mcp.name), "invalid MCP asset name")
+        bundle = out / mcp.name
+        shutil.copyfile(mcp, bundle)
+        check_mcp(bundle, snapshot)
     go = re.search(r"^go (\d+\.\d+\.\d+)$", git("show", commit + ":backend/go.mod"), re.M)
     require(go, "missing Go version")
     builder = "sub2api-local/checks:" + go[1]
@@ -130,6 +168,9 @@ def build(commit, version, out):
     manifest = dict(version=version, commit=commit, binary_sha256=binary_sha, image_id=image_id, archives=digests,
                     archive_sha256=digests[archive.name], image_sha256=sha(out / "image.tar"),
                     deploy_sha256=sha(out / "deploy.py"), migrations=migrations, compatibility=rules)
+    if mcp:
+        manifest["mcp"] = bundle.name
+        digests[bundle.name] = sha(bundle)
     (out / "checksums.txt").write_bytes(checksums(digests).encode())
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
@@ -139,7 +180,7 @@ def validate(out, commit, version):
     m = json.loads((out / "manifest.json").read_bytes())
     require((m["commit"], m["version"]) == (commit, version), "build belongs to another commit")
     digests = m["archives"]
-    require(set(digests) == set(release_archives(version)), "wrong release matrix")
+    require(set(digests) == set(release_files(m)), "wrong release matrix")
     require(m["archive_sha256"] == digests[archive_name(version)], "deployment archive mismatch")
     for name, digest in digests.items():
         require(sha(out / name) == digest, "wrong checksum: " + name)
@@ -219,7 +260,7 @@ def publish(out, m, notes, lease):
         release = api("releases", "POST", dict(tag_name=tag, target_commitish=commit, name="Sub2API " + tag,
                                              body=notes.strip(), draft=True))
     rid = release["id"]
-    assets = [out / name for name in release_archives(version) + ["checksums.txt"]]
+    assets = [out / name for name in release_files(m) + ["checksums.txt"]]
     existing = {a["name"]: a for a in release["assets"]}
     require(existing.keys() <= {a.name for a in assets}, "unexpected draft assets")
     for asset in assets:
@@ -241,7 +282,7 @@ def verify_release(api, out, m, notes=None):
     check_origin()
     check_refs(m["commit"], "refs/tags/" + tag)
     assets = {a["name"]: a["digest"] for a in release["assets"] if a["state"] == "uploaded"}
-    expected = release_archives(m["version"]) + ["checksums.txt"]
+    expected = release_files(m) + ["checksums.txt"]
     require(set(assets) == set(expected), "unexpected published assets")
     for name in expected:
         require(assets.get(name) == "sha256:" + sha(out / name), "published checksum mismatch: " + name)
@@ -299,7 +340,10 @@ def main():
     parser.add_argument("--host", choices=HOSTS, help="only deploy this host")
     parser.add_argument("--old-sha", help="expected SHA256 of the currently installed binary")
     parser.add_argument("--reuse", type=Path, help="reuse an existing local build for this commit")
+    parser.add_argument("--mcp-zip", type=Path, help="attach a tested Windows Sub2 MCP ZIP to a new build")
     args = parser.parse_args()
+    if args.mcp_zip and (args.reuse or not args.mcp_zip.is_file()):
+        parser.error("--mcp-zip requires an existing bundle and cannot change a reused manifest")
     if args.publish and not (args.notes and args.lease):
         parser.error("--publish requires --notes and --lease")
     if args.deploy and not re.fullmatch(r"[a-f0-9]{64}", args.old_sha or ""):
@@ -316,7 +360,7 @@ def main():
     else:
         (ROOT / "output").mkdir(exist_ok=True)
         out = Path(tempfile.mkdtemp(prefix=f"{version}-{commit[:9]}-", dir=ROOT / "output"))
-        build(commit, version, out)
+        build(commit, version, out, args.mcp_zip)
     m = validate(out, commit, version)
     print("Local build:", out, flush=True)
     if args.publish:

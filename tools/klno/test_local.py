@@ -1,10 +1,13 @@
 """Offline tests: no Docker, credentials, GitHub or SSH required."""
 import hashlib
+import io
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 import deploy
 import local
@@ -84,6 +87,39 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "wrong checksum"):
             local.validate(self.out, self.commit, self.version)
 
+    def test_mcp_is_checked_against_commit_and_published_but_not_deployed(self):
+        bundle = self.out / "sub2-mcp-2.0.0-windows-x64.zip"
+        snapshot = self.out / "source.tar"
+        code = b'VERSION = "2.0.0"\n'
+        with tarfile.open(snapshot, "w") as src:
+            info = tarfile.TarInfo("tools/sub2-mcp/sub2_mcp.py")
+            info.size = len(code)
+            src.addfile(info, io.BytesIO(code))
+        for body in (code + b"# changed\n", code):
+            with zipfile.ZipFile(bundle, "w") as package:
+                package.writestr("sub2-mcp/src/sub2_mcp.py", body)
+                package.writestr("sub2-mcp/sub2-mcp.exe", b"mock")
+            if body != code:
+                with self.assertRaisesRegex(RuntimeError, "source mismatch"):
+                    local.check_mcp(bundle, snapshot)
+        local.check_mcp(bundle, snapshot)
+        self.m["mcp"] = bundle.name
+        self.m["archives"][bundle.name] = deploy.sha(bundle)
+        (self.out / "checksums.txt").write_bytes(local.checksums(self.m["archives"]).encode())
+        (self.out / "manifest.json").write_text(json.dumps(self.m))
+        with patch.object(local.subprocess, "check_output", return_value=b"deploy.py"):
+            local.validate(self.out, self.commit, self.version)
+        self.publish()
+        self.assertEqual([a["name"] for a in self.draft["assets"]], self.names + [bundle.name, "checksums.txt"])
+        self.assertIn(bundle.name, (self.out / "checksums.txt").read_text())
+        self.check_deployment_files()
+        self.draft["assets"][-2]["digest"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(RuntimeError, "published checksum mismatch"):
+            self.publish()
+        bundle.write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "wrong checksum"):
+            local.validate(self.out, self.commit, self.version)
+
     def test_conflicting_draft_never_published(self):
         self.api("assets?name=" + self.archive, data=b"unrelated", upload=True)
         with self.assertRaisesRegex(RuntimeError, "asset mismatch"):
@@ -144,6 +180,9 @@ class ReleaseTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_same_release_both_hosts_image_only_on_lan(self):
+        self.check_deployment_files()
+
+    def check_deployment_files(self):
         stage = f"/root/release-{self.version}-{self.commit[:9]}.stage.12345678"
         responses = []
         for host in local.HOSTS:
@@ -153,6 +192,8 @@ class ReleaseTests(unittest.TestCase):
             lan, byte = [c.args for c in run.call_args_list]
             for args in (lan, byte):
                 self.assertIn(str(self.out / self.archive), args)
+            if "mcp" in self.m:
+                self.assertNotIn(str(self.out / self.m["mcp"]), args)
             self.assertIn(str(self.out / "image.tar"), lan)
             self.assertNotIn(str(self.out / "image.tar"), byte)
 

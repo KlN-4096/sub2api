@@ -803,6 +803,15 @@ func (s *APIKeyService) GetByKey(ctx context.Context, key string) (*APIKey, erro
 		}
 	}
 
+	return s.GetByKeyFresh(ctx, key)
+}
+
+// GetByKeyFresh skips auth snapshots for routes granting access to stored
+// user resources. It still shares the bounded authentication lookup queue.
+func (s *APIKeyService) GetByKeyFresh(ctx context.Context, key string) (*APIKey, error) {
+	if len(key) == 0 || len(key) > MaxAPIKeyCredentialBytes || !utf8.ValidString(key) {
+		return nil, ErrAPIKeyNotFound
+	}
 	apiKey, err := s.lookupAPIKeyForAuth(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("get api key: %w", err)

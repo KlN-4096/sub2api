@@ -11,7 +11,7 @@ import (
 
 // 真实客户端的请求体是 serde 结构体序列化的，顶层键序固定为字段声明序；网关的非透传
 // 路径把请求体解成 map[string]any 再 marshal，Go 按字典序输出，两者完全对不上。
-// ResponsesApiRequest 取自 rust-v0.179.0 codex-api/src/common.rs。路由字段必须在
+// ResponsesApiRequest 取自 rust-v0.180.0 codex-api/src/common.rs。路由字段必须在
 // 可能很大的 input 前。兼容旧客户端的 instructions，不将其改写成新的 input 项。
 // /responses/compact 保留原有 CompactionInput 顺序。
 //
@@ -148,7 +148,7 @@ func reorderCodexTopLevelFields(body []byte, order []string) []byte {
 	return append(out, '}')
 }
 
-// rust-v0.179.0 ResponseCreateWsRequest：外层 serde tag 在最前；tool_results 不序列化。
+// rust-v0.180.0 ResponseCreateWsRequest：外层 serde tag 在最前；tool_results 不序列化。
 var codexWSCreateFieldOrder = []string{
 	"type", "model", "stream", "service_tier", "previous_response_id", "instructions", "input",
 	"tools", "tool_choice", "parallel_tool_calls", "reasoning", "store", "stream_options", "include",

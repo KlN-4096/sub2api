@@ -26,8 +26,30 @@ export async function updateApiKeyGroup(id: number, groupId: number | null): Pro
   return data
 }
 
+export interface CodexToolSettings {
+  accounts: { id: number; name: string }[]
+  available: string[]
+  account_id: number
+  tools: string[]
+  stale: boolean
+  recent: {
+    user_id: number
+    account_id: number
+    tool: string
+    status: string
+    created_at: string
+  }[]
+}
+
 export const apiKeysAPI = {
-  updateApiKeyGroup
+  updateApiKeyGroup,
+  async getCodexTools(id: number): Promise<CodexToolSettings> {
+    const { data } = await apiClient.get<CodexToolSettings>(`/admin/api-keys/${id}/codex-tools`)
+    return data
+  },
+  async setCodexTools(id: number, accountID: number, tools: string[]): Promise<void> {
+    await apiClient.put(`/admin/api-keys/${id}/codex-tools`, { account_id: accountID, tools })
+  }
 }
 
 export default apiKeysAPI
