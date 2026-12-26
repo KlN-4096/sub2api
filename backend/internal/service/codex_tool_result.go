@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tidwall/gjson"
 )
@@ -67,26 +68,26 @@ func toolFields(src toolObject, fields ...string) toolObject {
 }
 
 type appReply struct {
-	IsError bool       `json:"isError"`
+	IsError *bool      `json:"isError"`
 	Data    toolObject `json:"structuredContent"`
 	Content []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 		MIME string `json:"mimeType"`
 		Data []byte `json:"data"`
+		openaivideo.SoundLink
 	} `json:"content"`
 }
 
-// A resource ID can ONLY originate in the canonical structured receipt of a
-// successful create operation. Never infer ownership from text, hyperlinks,
-// an input parameter, MCP metadata, a search result, or a read response.
-func (p codexToolPolicy) project(args toolObject, raw []byte, page *codexVideoPage) (*mcp.CallToolResult, *CodexToolResource) {
+// Upstream IDs can ONLY be granted from structured creation receipts.
+// Sound file replies instead receive a local ID bound to verified bytes.
+func (p codexToolPolicy) project(args toolObject, raw []byte, page *codexVideoPage, sound *codexSoundCall) (*mcp.CallToolResult, *CodexToolResource) {
 	var reply appReply
 	if !ValidCodexToolJSON(raw) || json.Unmarshal(raw, &reply) != nil {
 		return nil, nil
 	}
 	data := reply.Data
-	if reply.IsError || data["error"] != nil || data["success"] == false || data["ok"] == false {
+	if (reply.IsError != nil && *reply.IsError) || data["error"] != nil || data["success"] == false || data["ok"] == false {
 		return toolFailure("The upstream tool rejected this request. Do not retry automatically."), nil
 	}
 	for _, field := range []string{"status", "state"} {
@@ -189,24 +190,7 @@ func (p codexToolPolicy) project(args toolObject, raw []byte, page *codexVideoPa
 		}
 		out = toolFields(data, "voice_id", "description")
 	case "sound.generate_audio", "sound.extend_audio", "sound.get_audio_result":
-		id, _ := data["task_id"].(string)
-		if p.upstream == "sound.get_audio_result" {
-			if data["task_id"] != nil && args["task_id"] != id {
-				return nil, nil
-			}
-		} else if data["task_id"] != nil {
-			if !toolResourceID.MatchString(id) {
-				return nil, nil
-			}
-			created = record(id)
-		}
-		media := reply.media(false, true, nil)
-		if id == "" && len(media) == 0 {
-			return nil, nil
-		}
-		result := toolData(toolFields(data, "task_id", "status", "seconds", "retry_after_seconds"))
-		result.Content = append(result.Content, media...)
-		return result, created
+		return reply.soundResult(args, sound)
 	case "video_understanding.video_view":
 		modes, _ := args["modalities"].([]any)
 		return reply.videoResult(slices.Contains(modes, any("frames")), slices.Contains(modes, any("audio")), page), nil

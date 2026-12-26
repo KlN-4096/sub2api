@@ -34,6 +34,11 @@ type CodexToolResource struct {
 	Kind      string    `json:"kind"`
 	ID        string    `json:"id"`
 	CreatedAt time.Time `json:"created_at,omitempty"`
+
+	// Private lookup hint and proof for a completed Sound file. Never send
+	// either field to MCP clients, including through list_my_resources.
+	SoundTaskID string `json:"-"`
+	SoundSHA256 []byte `json:"-"`
 }
 
 type CodexToolCall struct {
@@ -50,7 +55,7 @@ type CodexToolRepository interface {
 	SetCodexToolGrants(context.Context, []CodexToolGrant) error
 	CodexToolRoute(context.Context, int64) (CodexToolRoute, error)
 	SetCodexToolRoute(context.Context, int64, CodexToolRoute) error
-	OwnsCodexToolResource(context.Context, CodexToolGrant, string, string) (bool, error)
+	OwnedCodexToolResource(context.Context, CodexToolGrant, string, string) (*CodexToolResource, error)
 	ListCodexToolResources(context.Context, CodexToolGrant, []string) ([]CodexToolResource, error)
 	StartCodexToolCall(context.Context, CodexToolGrant, string) (int64, error)
 	FinishCodexToolCall(context.Context, CodexToolGrant, int64, string, *CodexToolResource) error

@@ -98,11 +98,11 @@ func buildCodexToolPolicies() map[string]codexToolPolicy {
 	caption := object(toolObject{"description": text(4096), "genres": tags, "instruments": tags, "keywords": tags, "language": text(128)}, "description")
 	duration := toolObject{"type": "number", "minimum": 0.1, "maximum": 180}
 	line := object(toolObject{"text": text(4096), "start": seconds, "end": seconds, "throughout": toolObject{"type": "boolean"}}, "text")
-	add("sound.generate_audio", "audio_task", "Generate new audio from a caption, with seconds in 0.1 s increments. May save the prompt and clip in the upstream account. Do not retry on error.", false,
+	add("sound.generate_audio", "audio_task", "Generate new audio from a caption, with seconds in 0.1 s increments. May save the prompt and clip in the upstream account. For longer clips use sound_get_audio_result with task_id and next_part. Do not retry on error.", false,
 		object(toolObject{"caption": caption, "seconds": duration, "seed": integer, "transcript": array(line, 1, 128),
 			"transcript_mode": toolObject{"type": "string", "enum": []string{"description", "transcript"}}}, "caption", "seconds"))
-	add("sound.get_audio_result", "audio_task", "Check only a task_id issued to you by this gateway. Stop on failure.", true,
-		object(toolObject{"task_id": id}, "task_id"))
+	add("sound.get_audio_result", "audio_task", "Retrieve only your gateway task_id while available upstream. Defaults to part 0. If next_part is present, pass that as part to read the next lossless WAV segment (up to 60 seconds). Stop on failure.", true,
+		object(toolObject{"task_id": id, "part": toolObject{"type": "integer", "minimum": 0, "maximum": 2}}, "task_id"))
 	add("sound.create_voice", "voice", "Save a new voice only after explicit user approval. Supply a voice description and a complete spoken sentence as script_hint.", false,
 		object(toolObject{"description": text(4096), "script_hint": text(4096)}, "description", "script_hint"))
 	add("sound.get_voice", "voice", "Look up your gateway-created voice only.", true,
@@ -151,6 +151,9 @@ func (p codexToolPolicy) available(tool openaivideo.AppTool) bool {
 		}
 	}
 	for field := range properties {
+		if p.upstream == "sound.get_audio_result" && field == "part" {
+			continue // Local selection, never an upstream argument.
+		}
 		if p.tool.Name == videoViewTool && field == "file_id" {
 			field = "source_ref"
 		}

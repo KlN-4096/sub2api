@@ -42,6 +42,7 @@ type codexToolMemory struct {
 	grants    map[int64]service.CodexToolGrant
 	route     service.CodexToolRoute
 	resources map[string]service.CodexToolGrant
+	receipts  map[string]service.CodexToolResource
 	calls     []service.CodexToolCall
 	failStart bool
 }
@@ -83,11 +84,15 @@ func (db *codexToolMemory) SetCodexToolRoute(_ context.Context, _ int64, route s
 	return nil
 }
 
-func (db *codexToolMemory) OwnsCodexToolResource(_ context.Context, g service.CodexToolGrant, kind, id string) (bool, error) {
+func (db *codexToolMemory) OwnedCodexToolResource(_ context.Context, g service.CodexToolGrant, kind, id string) (*service.CodexToolResource, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	owner := db.resources[kind+":"+id]
-	return owner.UserID == g.UserID && owner.AccountID == g.AccountID && owner.MemberHash == g.MemberHash, nil
+	if owner.UserID != g.UserID || owner.AccountID != g.AccountID || owner.MemberHash != g.MemberHash {
+		return nil, nil
+	}
+	receipt := db.receipts[kind+":"+id]
+	return &receipt, nil
 }
 
 func (db *codexToolMemory) ListCodexToolResources(_ context.Context, g service.CodexToolGrant, kinds []string) ([]service.CodexToolResource, error) {
@@ -123,6 +128,10 @@ func (db *codexToolMemory) FinishCodexToolCall(_ context.Context, g service.Code
 			return service.ErrCodexToolDenied
 		}
 		db.resources[key] = g
+		if db.receipts == nil {
+			db.receipts = make(map[string]service.CodexToolResource)
+		}
+		db.receipts[key] = *resource
 	}
 	db.calls[id-1].Status = status
 	return nil

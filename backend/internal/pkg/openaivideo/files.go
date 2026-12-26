@@ -202,6 +202,8 @@ type WorkingLease struct {
 	turnPayloadHeld int64
 	transformHeld   int64
 	inferRespHeld   int64
+	soundOwner      OwnerHash
+	soundHeld       int64
 }
 
 // NewWorkingLease creates a per-request working-memory lease backed by s.
@@ -483,7 +485,9 @@ func (l *WorkingLease) ReleaseAll() {
 		return
 	}
 	l.mu.Lock()
-	refund := l.readHeld + l.framesHeld + l.docHeld + l.turnPayloadHeld + l.transformHeld + l.inferRespHeld
+	refund := l.readHeld + l.framesHeld + l.docHeld + l.turnPayloadHeld + l.transformHeld + l.inferRespHeld + l.soundHeld
+	owner, sound := l.soundOwner, l.soundHeld
+	l.soundHeld = 0
 	releaseSlot := l.slotHeld
 	l.slotHeld = false
 	l.readHeld = 0
@@ -495,6 +499,9 @@ func (l *WorkingLease) ReleaseAll() {
 	l.mu.Unlock()
 	if refund > 0 || releaseSlot {
 		l.store.releaseWorkingAndSlot(refund, releaseSlot)
+	}
+	if sound > 0 {
+		l.store.release(owner, sound)
 	}
 }
 

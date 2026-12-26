@@ -102,15 +102,22 @@ func requireCodexToolRow(result sql.Result) error {
 	return nil
 }
 
-func (r *accountRepository) OwnsCodexToolResource(ctx context.Context, g service.CodexToolGrant, kind, id string) (bool, error) {
-	rows, err := r.sql.QueryContext(ctx, `SELECT 1 FROM codex_tool_resources
+func (r *accountRepository) OwnedCodexToolResource(ctx context.Context, g service.CodexToolGrant, kind, id string) (*service.CodexToolResource, error) {
+	rows, err := r.sql.QueryContext(ctx, `SELECT COALESCE(sound_task_id,''), sound_sha256 FROM codex_tool_resources
 		WHERE member_hash=$1 AND kind=$2 AND resource_id=$3 AND user_id=$4 AND account_id=$5`,
 		g.MemberHash, kind, id, g.UserID, g.AccountID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	found := rows.Next()
-	return found, errors.Join(rows.Err(), rows.Close())
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		return nil, rows.Err()
+	}
+	resource := &service.CodexToolResource{Kind: kind, ID: id}
+	if err := rows.Scan(&resource.SoundTaskID, &resource.SoundSHA256); err != nil {
+		return nil, err
+	}
+	return resource, rows.Close()
 }
 
 func (r *accountRepository) ListCodexToolResources(ctx context.Context, g service.CodexToolGrant, kinds []string) ([]service.CodexToolResource, error) {
@@ -166,22 +173,25 @@ func (r *accountRepository) StartCodexToolCall(ctx context.Context, g service.Co
 func (r *accountRepository) FinishCodexToolCall(ctx context.Context, g service.CodexToolGrant, id int64, status string, resource *service.CodexToolResource) error {
 	// Register a resource and mark the receipt in the same statement. An ID
 	// collision must never overwrite ownership or release the result.
-	var kind, rid string
+	var kind, rid, task string
+	var digest []byte
 	if resource != nil {
 		kind, rid = resource.Kind, resource.ID
+		task, digest = resource.SoundTaskID, resource.SoundSHA256
 	}
 	rows, err := r.sql.QueryContext(ctx, `WITH pending AS (
 		SELECT id, user_id, account_id FROM codex_tool_calls
 		WHERE id=$1 AND api_key_id=$2 AND user_id=$3 AND account_id=$4 AND status='started' FOR UPDATE
 	), registered AS (
-		INSERT INTO codex_tool_resources (member_hash, kind, resource_id, user_id, account_id)
-		SELECT $5, $6, $7, user_id, account_id FROM pending WHERE $6::text <> '' AND $8::text='ok'
+		INSERT INTO codex_tool_resources (member_hash, kind, resource_id, user_id, account_id, sound_task_id, sound_sha256)
+		SELECT $5, $6, $7, user_id, account_id, NULLIF($9::text,''), $10::bytea
+		FROM pending WHERE $6::text <> '' AND $8::text='ok'
 		ON CONFLICT DO NOTHING RETURNING resource_id
 	)
 	UPDATE codex_tool_calls SET status=CASE
 		WHEN $6<>'' AND NOT EXISTS (SELECT 1 FROM registered) THEN 'unverified'
 		ELSE $8 END WHERE id IN (SELECT id FROM pending) RETURNING status`,
-		id, g.KeyID, g.UserID, g.AccountID, g.MemberHash, kind, rid, status)
+		id, g.KeyID, g.UserID, g.AccountID, g.MemberHash, kind, rid, status, task, digest)
 	if err != nil {
 		return err
 	}

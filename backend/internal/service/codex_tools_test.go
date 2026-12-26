@@ -88,7 +88,7 @@ func TestCodexToolResultProvenance(t *testing.T) {
 	} {
 		var args toolObject
 		require.NoError(t, json.Unmarshal([]byte(tc.input), &args))
-		out, resource := codexToolPolicies[tc.name].project(args, []byte(tc.raw), nil)
+		out, resource := codexToolPolicies[tc.name].project(args, []byte(tc.raw), nil, nil)
 		require.Nil(t, resource, tc.name)
 		require.True(t, out == nil || out.IsError, tc.name)
 	}
@@ -104,7 +104,7 @@ func TestCodexToolPrivateFieldsNotProjected(t *testing.T) {
 	} {
 		var args toolObject
 		require.NoError(t, json.Unmarshal([]byte(tc.input), &args))
-		out, resource := codexToolPolicies[tc.name].project(args, []byte(tc.raw), nil)
+		out, resource := codexToolPolicies[tc.name].project(args, []byte(tc.raw), nil, nil)
 		require.NotNil(t, out, tc.name)
 		if tc.kind != "" {
 			require.NotNil(t, resource)
@@ -129,14 +129,14 @@ func TestCodexToolVideoControlData(t *testing.T) {
 		out, _ := codexToolPolicies[videoViewTool].project(args, []byte(raw), &codexVideoPage{save: func(openaivideo.AppPageState) string {
 			t.Fatal("unverified cursor was stored")
 			return ""
-		}})
+		}}, nil)
 		require.Nil(t, out)
 	}
 	raw := `{"structuredContent":{"duration_seconds":3,"next_cursor":"private","frame_count":2},"content":[{"type":"text","text":"{}"},{"type":"text","text":"{\"next_cursor\":\"caption\"}"}]}`
 	out, _ := codexToolPolicies[videoViewTool].project(args, []byte(raw), &codexVideoPage{save: func(value openaivideo.AppPageState) string {
 		require.Equal(t, "private", value.Cursor)
 		return "opaque"
-	}})
+	}}, nil)
 	require.NotNil(t, out)
 	data, ok := out.StructuredContent.(toolObject)
 	require.True(t, ok)
@@ -171,6 +171,9 @@ func TestCodexToolPolicyClosed(t *testing.T) {
 		{"chatgpt_space_patch_page", `{"page_id":"x","changes":[{"block_id":"b","expected_hash":"v","replacements":[{"old":"a","new":"z","file_id":"foreign"}]}]}`},
 		{"sites_get_site", `{"project_id":"a","include_mcp_connection":true}`},
 		{"sound_generate_audio", `{"caption":{"description":"test"},"seconds":2,"retry_task_id":"foreign"}`},
+		{"sound_get_audio_result", `{"task_id":"t","part":3}`},
+		{"sound_get_audio_result", `{"task_id":"t","part":0.5}`},
+		{"sound_get_audio_result", `{"task_id":"t","url":"https://example.org"}`},
 		{"sound_extend_audio", `{"caption":{"description":"test"},"seconds":2,"voice_id":"a","source_state":"foreign"}`},
 		{videoViewTool, `{"file_id":"a","cursor":"foreign"}`},
 		{videoViewTool, `{"file_id":"a","modalities":["audio","audio"]}`},

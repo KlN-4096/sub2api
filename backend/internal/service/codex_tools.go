@@ -235,13 +235,20 @@ func (t *CodexTools) Call(ctx context.Context, name string, raw json.RawMessage)
 			args["cursor"] = page.state.Cursor
 		}
 	}
+	var sound *codexSoundCall
+	if p.kind == "audio_task" {
+		sound = &codexSoundCall{}
+	}
 	for field, kind := range map[string]string{
 		"space_id": "space", "page_id": "page", "project_id": "site", "task_id": "audio_task", "voice_id": "voice",
 	} {
 		if rid, ok := args[field].(string); ok {
-			owned, err := t.repo.OwnsCodexToolResource(ctx, t.grant, kind, rid)
-			if err != nil || !owned {
+			owned, err := t.repo.OwnedCodexToolResource(ctx, t.grant, kind, rid)
+			if err != nil || owned == nil {
 				return toolFailure("Resource not found in your gateway registry.")
+			}
+			if field == "task_id" && !sound.prepareRead(args, owned) {
+				return toolFailure("Invalid gateway Sound receipt.")
 			}
 		}
 	}
@@ -291,13 +298,26 @@ func (t *CodexTools) Call(ctx context.Context, name string, raw json.RawMessage)
 		}
 	}
 	status = "unverified"
-	result, resource := p.project(args, reply, page)
+	if sound != nil {
+		sound.fetch = func(link openaivideo.SoundLink) (*openaivideo.SoundClip, error) {
+			owner, ok := openaivideo.AppMediaOwner(t.grant.UserID, t.grant.AccountID, t.grant.MemberHash)
+			if !ok || !t.grantCurrent(ctx) {
+				return nil, ErrCodexToolDenied
+			}
+			return remote.SoundWAV(WithHTTPUpstreamPublicHostsOnly(ctx), owner, link, sound.part)
+		}
+	}
+	result, resource := p.project(args, reply, page, sound)
 	if result == nil {
 		return toolFailure("No verifiable tool result. Do not automatically retry a write.")
 	}
 	if result.IsError {
 		status = "upstream_error"
 		return result
+	}
+	if sound != nil && !t.grantCurrent(ctx) {
+		status = "denied"
+		return toolFailure("Tool authorization changed. Do not automatically retry a write.")
 	}
 	created, status = resource, "ok"
 	return result
