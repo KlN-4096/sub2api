@@ -510,6 +510,7 @@
       :account-ids="selIds"
       :selected-platforms="selPlatforms"
       :selected-types="selTypes"
+      :all-use-gateway-pool="allSelectedUseGatewayPool"
       :target="bulkEditTarget ?? undefined"
       :proxies="proxies"
       :groups="groups"
@@ -636,22 +637,15 @@ type AccountBulkEditTarget =
       selectedPlatforms: AccountPlatform[]
       selectedTypes: AccountType[]
     }
-const selPlatforms = computed<AccountPlatform[]>(() => {
-  const platforms = new Set(
-    accounts.value
-      .filter(a => isSelected(a.id))
-      .map(a => a.platform)
-  )
-  return [...platforms]
-})
-const selTypes = computed<AccountType[]>(() => {
-  const types = new Set(
-    accounts.value
-      .filter(a => isSelected(a.id))
-      .map(a => a.type)
-  )
-  return [...types]
-})
+const selectedRows = computed(() => accounts.value.filter(a => isSelected(a.id)))
+const selPlatforms = computed(() => [...new Set(selectedRows.value.map(a => a.platform))])
+const selTypes = computed(() => [...new Set(selectedRows.value.map(a => a.type))])
+// 跨页勾选时不能用当前页推断未加载账号的网关池状态。
+const allSelectedUseGatewayPool = computed(() =>
+  selectedRows.value.length > 0 &&
+  selectedRows.value.length === selIds.value.length &&
+  selectedRows.value.every(a => a.extra?.openai_gwpool === true)
+)
 const showCreate = ref(false)
 const showEdit = ref(false)
 const showSync = ref(false)

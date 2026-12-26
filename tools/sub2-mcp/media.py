@@ -10,6 +10,7 @@ import time
 import wave
 from contextlib import contextmanager
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 
 import av
@@ -23,6 +24,15 @@ MAX_FRAME_BYTES = 384 * 1024
 MAX_FRAMES = 12
 MAX_SMALL_FRAMES = 48
 SMALL_FRAME_PIXELS = 320 * 180
+OVERVIEW_PROBES = MAX_FRAMES * 2
+MAX_OVERVIEW_PIXELS = 800 * 450
+OVERVIEW_ANCHORS = 6
+MOTION_PREVIEW = (64, 36)
+OVERVIEW_NOISE_PEAK = 16
+OVERVIEW_DETAIL_PEAK = 64
+OVERVIEW_NOISE_MEAN = 3
+MAX_CHANGE_WINDOWS = 3
+LOCAL_CHANGE_WEIGHT = 0.125
 PAGE_IMAGE_BYTES = MAX_FRAME_BYTES * MAX_FRAMES
 MAX_SIMILAR_DELTA = 10
 MAX_SIMILAR_MEAN = 2.0
@@ -30,6 +40,9 @@ DECODE_SECONDS = 35
 SAMPLE_RATE = 24000
 MIN_SAMPLES = 300  # 12.5 ms
 AUDIO_PROFILES = {"standard": (SAMPLE_RATE, 1), "preview": (16000, 1), "stereo": (48000, 2)}
+AAC_BIT_RATES = {"standard": 64000, "preview": 32000, "stereo": 160000}
+AUTO_AAC_SECONDS = {"standard": 3, "preview": 1}
+AAC_CHUNK_SAMPLES = 8192
 MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 SEEK_GAP = 3
 EXTENSIONS = frozenset("""
@@ -95,11 +108,15 @@ def _identity(file):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
+class SourceChanged(MediaError):
+    pass
+
+
 def check_source(source, roots):
     path = local_path(str(source.path), roots)
     with path.open("rb") as file:
         if _identity(file) != source.identity:
-            raise MediaError("Media changed. Call get_metadata again.")
+            raise SourceChanged("Media changed. Call get_metadata again.")
 
 
 def check_video_upload(source, roots):
@@ -181,6 +198,8 @@ def inspect_file(path: str, roots: tuple[Path, ...]) -> Source:
                 fps = float(video.average_rate)
         meta = dict(duration_seconds=duration, width=width, height=height, source_fps=fps,
                     has_video=video is not None, has_audio=audio is not None)
+        if audio is not None:
+            meta.update(source_sample_rate_hz=audio.cctx.sample_rate, source_channels=audio.cctx.channels)
         return Source(resolved, identity, meta, origin,
                       video.index if video is not None else None,
                       audio.index if audio is not None else None)
@@ -248,13 +267,57 @@ def repeated(previous, image, policy):
             and max(ImageStat.Stat(diff).mean) <= MAX_SIMILAR_MEAN)
 
 
-def encode_image(image):
+def select_overview(frames, metadata):
+    """One bounded pass. Preserve coverage first, spend remaining slots on visible changes."""
+    candidates, changes = [], []
+    previous = None
+    last_stamp = None
+    count = 0
+    for stamp, actual, image in frames:
+        count += 1
+        thumb = image.resize(MOTION_PREVIEW, Image.Resampling.BOX)
+        if previous is not None:
+            stats = ImageStat.Stat(ImageChops.difference(previous, thumb))
+            peak = max(high for _, high in stats.extrema)
+            mean = max(stats.mean)
+            if peak <= OVERVIEW_NOISE_PEAK and mean <= OVERVIEW_NOISE_MEAN:
+                # Ignore codec shimmer without losing e.g. a single bright pixel.
+                detail = ImageChops.difference(candidates[-1][2], image)
+                if max(high for _, high in detail.getextrema()) <= OVERVIEW_DETAIL_PEAK:
+                    last_stamp = stamp
+                    continue
+            # A small localized change (e.g. a dialog on a still screen) matters too.
+            score = mean + peak * LOCAL_CHANGE_WEIGHT
+            changes.append((score, len(candidates), last_stamp, stamp))
+        candidates.append((stamp, actual, image))
+        previous, last_stamp = thumb, stamp
+    changes.sort(key=lambda c: -c[0])
+    metadata.update(probe_count=count, omitted_repeats=count - len(candidates))
+    if changes:
+        metadata["change_windows_seconds"] = sorted([a, b] for _, _, a, b in changes[:MAX_CHANGE_WINDOWS])
+    if len(candidates) <= MAX_FRAMES:
+        return candidates
+    # Keep the first and last distinct frames; distribute anchors across the timeline,
+    # rather than letting one busy scene displace the rest of a clip.
+    selected = set()
+    for i in range(OVERVIEW_ANCHORS):
+        target = candidates[0][0] + (candidates[-1][0] - candidates[0][0]) * i / (OVERVIEW_ANCHORS - 1)
+        selected.add(min(range(len(candidates)), key=lambda j: abs(candidates[j][0] - target)))
+    for _, index, _, _ in changes:
+        if len(selected) >= MAX_FRAMES:
+            break
+        selected.add(index)
+    return [candidates[i] for i in sorted(selected)]
+
+
+def encode_image(image, overview=False):
     limit = PAGE_IMAGE_BYTES // frame_capacity(image.size)
     # Prefer lossless capture for text, pixel art, and small preview frames.
-    buf = io.BytesIO()
-    image.save(buf, format="PNG", compress_level=2)
-    if buf.tell() <= limit:
-        return "image/png", base64.b64encode(buf.getbuffer()).decode("ascii")
+    if not overview or math.prod(image.size) <= SMALL_FRAME_PIXELS:
+        buf = io.BytesIO()
+        image.save(buf, format="PNG", compress_level=2)
+        if buf.tell() <= limit:
+            return "image/png", base64.b64encode(buf.getbuffer()).decode("ascii")
     for quality in (85, 65, 45):
         buf = io.BytesIO()
         image.save(buf, format="JPEG", quality=quality)
@@ -299,7 +362,50 @@ def read_frames(source, roots, targets, end, size, crop, deadline):
                    _render(current, size, crop))
 
 
-def read_audio(source, roots, start, end, deadline, profile="standard"):
+def _encode_m4a(pcm, rate, channels, bit_rate, deadline):
+    """Encode only the selected samples, without copying source tags or writing a file."""
+    stride = channels * 2
+    layout = "mono" if channels == 1 else "stereo"
+    buf = io.BytesIO()
+    with av.open(buf, "w", format="ipod", options={"movie_timescale": str(rate)}) as container:
+        stream = container.add_stream("aac", rate=rate)
+        stream.cctx.layout = layout
+        stream.cctx.bit_rate = bit_rate
+        stream.cctx.thread_count = 1
+        stream.cctx.options = {"aac_coder": "fast"}
+        time_base = Fraction(1, rate)
+        for pos in range(0, len(pcm), AAC_CHUNK_SAMPLES * stride):
+            _check_time(deadline)
+            part = pcm[pos:pos + AAC_CHUNK_SAMPLES * stride]
+            frame = av.AudioFrame(format="s16", layout=layout, samples=len(part) // stride)
+            frame.sample_rate, frame.time_base, frame.pts = rate, time_base, pos // stride
+            frame.planes[0].update(part)
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode(None))
+    return buf.getvalue()
+
+
+def _encode_audio(pcm, profile, audio_format, deadline):
+    rate, channels = AUDIO_PROFILES[profile]
+    duration = len(pcm) / (rate * channels * 2)
+    # Keep short, timing-sensitive effects and spatial checks lossless by default.
+    if audio_format == "m4a" or (audio_format == "auto" and duration >= AUTO_AAC_SECONDS.get(profile, math.inf)):
+        try:
+            data = _encode_m4a(pcm, rate, channels, AAC_BIT_RATES[profile], deadline)
+        except (av.FFmpegError, ValueError, LookupError) as exc:
+            if audio_format == "m4a":
+                raise MediaError("M4A encoding unavailable. Choose audio_format=wav.") from exc
+        else:
+            if audio_format == "m4a" or len(data) < len(pcm):
+                return "audio/mp4", base64.b64encode(data).decode("ascii")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as out:
+        out.setparams((channels, 2, rate, 0, "NONE", "not compressed"))
+        out.writeframes(pcm)
+    return "audio/wav", base64.b64encode(buf.getbuffer()).decode("ascii")
+
+
+def read_audio(source, roots, start, end, deadline, profile="standard", audio_format="auto"):
     """Trim on the media timeline after resampling; preserve gaps between packets."""
     rate, channels = AUDIO_PROFILES[profile]
     stride = channels * 2
@@ -334,10 +440,8 @@ def read_audio(source, roots, start, end, deadline, profile="standard"):
                 begin, finish = min(begin, left), max(finish, right)
     if finish - begin < minimum:
         raise NoAudioSamples("No usable audio samples in this interval.")
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as out:
-        out.setparams((channels, 2, rate, 0, "NONE", "not compressed"))
-        out.writeframes(memoryview(pcm)[stride * (begin - first):stride * (finish - first)])
+    samples = memoryview(pcm)[stride * (begin - first):stride * (finish - first)]
+    mime, data = _encode_audio(samples, profile, audio_format, deadline)
     return (round(begin / rate - source.origin, 6),
             round(finish / rate - source.origin, 6),
-            base64.b64encode(buf.getbuffer()).decode("ascii"))
+            mime, data)

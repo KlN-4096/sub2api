@@ -80,9 +80,13 @@ function mountModal(extraProps: Record<string, unknown> = {}) {
   })
 }
 
+function mountLegacyPool() {
+  return mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'], allUseGatewayPool: true })
+}
+
 describe('continuous gateway ticket waiting', () => {
   it('supports explicit enable and disable without adding unchanged wait thresholds', async () => {
-    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+    const wrapper = mountLegacyPool()
     const field = 'openai_gwpool_continuous_wait'
     const apply = wrapper.get<HTMLInputElement>(`[data-testid="bulk-gwpool-apply-${field}"]`)
     const value = wrapper.get<HTMLInputElement>(`[data-testid="bulk-gwpool-value-${field}"]`)
@@ -101,8 +105,33 @@ describe('continuous gateway ticket waiting', () => {
 })
 
 describe('BulkEditAccountModal', () => {
+  it('hides the retired gateway pool for normal and filtered selections', async () => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+    expect(wrapper.find('[data-testid="bulk-gwpool"]').exists()).toBe(false)
+    await wrapper.setProps({ allUseGatewayPool: true, target: { mode: 'filtered', filters: { platform: 'openai' } } })
+    expect(wrapper.find('[data-testid="bulk-gwpool"]').exists()).toBe(false)
+  })
+
+  it('never submits hidden pool edits if the selection stops being pool-only', async () => {
+    const wrapper = mountLegacyPool()
+    await wrapper.get('[data-testid="bulk-gwpool-apply-openai_gwpool_stop_gateways"]').setValue(true)
+    await wrapper.setProps({ allUseGatewayPool: false, accountIds: [1, 3] })
+    expect(wrapper.find('[data-testid="bulk-gwpool"]').exists()).toBe(false)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(showError).toHaveBeenCalledWith('admin.accounts.bulkEdit.noFieldsSelected')
+    await wrapper.get('#bulk-edit-openai-passthrough-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 3], {
+      extra: { openai_passthrough: false, openai_oauth_passthrough: false }
+    })
+    await wrapper.setProps({ allUseGatewayPool: true, accountIds: [1, 2] })
+    expect(wrapper.get<HTMLInputElement>('[data-testid="bulk-gwpool-apply-openai_gwpool_stop_gateways"]').element.checked).toBe(false)
+  })
+
   it('网关池只发送勾选字段，不回写旧策略，空Key保留且无后台预热', async () => {
-    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth', 'setup-token'] })
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth', 'setup-token'], allUseGatewayPool: true })
     expect(wrapper.find('[data-testid="bulk-gwpool"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="bulk-gwpool-shutdown-note"]').text()).toBe('admin.accounts.openai.gwpoolShutdownNote')
     expect(wrapper.find('[data-testid*="prewarm"]').exists()).toBe(false)
@@ -124,10 +153,10 @@ describe('BulkEditAccountModal', () => {
   })
 
   it('网关池不支持混合平台；取消勾选字段不再提交', async () => {
-    const mixed = mountModal({ selectedPlatforms: ['openai', 'anthropic'], selectedTypes: ['oauth'] })
+    const mixed = mountModal({ selectedPlatforms: ['openai', 'anthropic'], selectedTypes: ['oauth'], allUseGatewayPool: true })
     expect(mixed.find('[data-testid="bulk-gwpool"]').exists()).toBe(false)
     mixed.unmount()
-    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+    const wrapper = mountLegacyPool()
     await wrapper.get('[data-testid="bulk-gwpool-apply-openai_gwpool_resume_gateways"]').setValue(true)
     await wrapper.get('[data-testid="bulk-gwpool-apply-openai_gwpool_resume_gateways"]').setValue(false)
     await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
@@ -138,7 +167,7 @@ describe('BulkEditAccountModal', () => {
   })
 
   it('票验证超时独立勾选、留空恢复默认，取消后不提交', async () => {
-    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+    const wrapper = mountLegacyPool()
     const key = 'openai_gwpool_probe_timeout_s'
     await wrapper.get(`[data-testid="bulk-gwpool-apply-${key}"]`).setValue(true)
     const value = wrapper.get<HTMLInputElement>(`[data-testid="bulk-gwpool-value-${key}"]`)
@@ -164,7 +193,7 @@ describe('BulkEditAccountModal', () => {
   })
 
   it('停止门槛独立勾选默认5，留空恢复默认且不改恢复门槛', async () => {
-    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+    const wrapper = mountLegacyPool()
     const key = 'openai_gwpool_stop_gateways'
     await wrapper.get(`[data-testid="bulk-gwpool-apply-${key}"]`).setValue(true)
     expect(wrapper.get<HTMLInputElement>(`[data-testid="bulk-gwpool-value-${key}"]`).element.value).toBe('5')
@@ -179,7 +208,7 @@ describe('BulkEditAccountModal', () => {
   })
 
   it('恢复阈值独立勾选默认50，留空恢复默认且不改停调阈值', async () => {
-    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+    const wrapper = mountLegacyPool()
     await wrapper.get('[data-testid="bulk-gwpool-apply-openai_gwpool_resume_gateways"]').setValue(true)
     expect(wrapper.get<HTMLInputElement>('[data-testid="bulk-gwpool-value-openai_gwpool_resume_gateways"]').element.value).toBe('50')
     await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
@@ -1026,7 +1055,7 @@ describe('BulkEditAccountModal', () => {
   })
 
   it('explicitly applies a 24-hour cooldown reset or disables it with zero', async () => {
-    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+    const wrapper = mountLegacyPool()
     await wrapper.get('[data-testid="bulk-gwpool-apply-openai_gwpool_cooldown_reset_hours"]').setValue(true)
     await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
     await flushPromises()

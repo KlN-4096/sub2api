@@ -31,6 +31,7 @@ const mockToolCatalog = `{"tools":[
 	{"name":"sites.list_sites","inputSchema":{"type":"object"},"_meta":{"_codex_apps":{"resource_uri":"/sites/list"}}},
 	{"name":"chatgpt_space.create_page","inputSchema":{"type":"object","properties":{"title":{},"space_id":{},"initial_blocks":{},"idempotency_key":{}},"required":["title"]},"_meta":{"_codex_apps":{"resource_uri":"/space/create"}}},
 	{"name":"chatgpt_space.get_space","inputSchema":{"type":"object","properties":{"space_id":{},"other":{}},"required":["space_id","other"]},"_meta":{"_codex_apps":{"resource_uri":"/space/get"}}},
+	{"name":"sound.generate_audio","inputSchema":{"type":"object","properties":{"caption":{},"seconds":{},"seed":{},"transcript":{},"transcript_mode":{}},"required":["caption","seconds"]},"_meta":{"_codex_apps":{"resource_uri":"/sound/generate"}}},
 	{"name":"video_understanding.video_view","inputSchema":{"type":"object","properties":{"source_ref":{},"start":{},"end":{},"fps":{},"modalities":{},"resolution":{},"cursor":{}},"required":["source_ref"]},"_meta":{"_codex_apps":{"resource_uri":"/video/view"}}}
 ]}`
 
@@ -160,6 +161,8 @@ func toolHarness(t *testing.T) (*videoRouteHarness, *codexToolMemory) {
 				result = siteReply
 			case "chatgpt_space.create_page":
 				result = `{"content":[],"structuredContent":{"metadata":{"page_id":"page_123","creator_account_user_id":"PRIVATE"}}}`
+			case "sound.generate_audio":
+				result = `{"structuredContent":{"task_id":"task-proxy","status":"pending"}}`
 			case "video_understanding.video_view":
 				result = `{"content":[{"type":"text","text":"{\"duration_seconds\":2.4,\"source_ref\":\"PRIVATE\"}"},{"type":"image","data":"YWJj","mimeType":"image/png","_meta":{"url":"PRIVATE"}},{"type":"audio","data":"YWJj","mimeType":"audio/wav"}]}`
 			default:
@@ -617,6 +620,60 @@ func TestCodexToolsAdminGrant(t *testing.T) {
 	require.Equal(t, 200, do("jwt", "PUT", group, `{"account_id":0}`).Code)
 	require.Equal(t, 403, codexToolRequest(h, "sk-video-alice", toolList).Code)
 	require.Empty(t, h.upstream.snapshot())
+}
+
+func TestCodexToolsLoopbackProxy(t *testing.T) {
+	h, db := toolHarness(t)
+	grantTools(t, h, "sound_generate_audio")
+	// A real listener supplies http.LocalAddrContextKey, unlike a recorder.
+	srv := httptest.NewServer(h.router)
+	defer srv.Close()
+	const call = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sound_generate_audio","arguments":{"caption":{"description":"test"},"seconds":2}}}`
+	post := func(host, forwardedHost, proto, origin, body string, auth bool, status int) string {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/v1/mcp", strings.NewReader(body))
+		require.NoError(t, err)
+		req.Host = host
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if auth {
+			req.Header.Set("Authorization", "Bearer sk-video-alice")
+		}
+		if proto != "" {
+			req.Header.Set("X-Forwarded-Proto", proto)
+		}
+		if forwardedHost != "" {
+			req.Header.Set("X-Forwarded-Host", forwardedHost)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		resp, err := srv.Client().Do(req)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, resp.Body.Close()) }()
+		data, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, status, resp.StatusCode, "%s: %s", host, data)
+		return string(data)
+	}
+	const sub, cn = "sub.klno.top", "cn.sub.klno.top"
+	post(sub, sub, "https", "", toolList, false, 401)
+	post(sub, sub, "https", "https://"+sub, call, true, 403)
+	post("sub.klno.top.invalid", sub, "https", "", call, true, 403)
+	post(sub, "other.invalid", "https", "", call, true, 403)
+	post(sub, sub+",other.invalid", "https", "", call, true, 403)
+	post(sub+":8080", sub, "https", "", call, true, 403)
+	post(sub, sub, "http", "", call, true, 403)
+	post(sub, "", "", "", call, true, 403)
+	require.Empty(t, h.upstream.snapshot())
+	for _, host := range []string{sub, cn, sub + ":443"} {
+		require.Contains(t, post(host, host, "https", "", toolList, true, 200), "sound_generate_audio")
+	}
+	// The cn site forwards the main Host but keeps its own X-Forwarded-Host.
+	reply := post(sub, cn, "https", "", call, true, 200)
+	require.Equal(t, "task-proxy", gjson.Get(reply, "result.structuredContent.task_id").String(), reply)
+	require.Len(t, db.calls, 1)
+	require.Equal(t, "ok", db.calls[0].Status)
 }
 
 func TestCodexToolsStreamableClient(t *testing.T) {

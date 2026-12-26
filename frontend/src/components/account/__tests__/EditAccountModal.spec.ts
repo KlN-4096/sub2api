@@ -416,7 +416,7 @@ describe('EditAccountModal', () => {
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
     const wrapper = mountModal(account)
     expect(wrapper.get<HTMLInputElement>('[data-testid="edit-quality-guard-enabled"]').element.checked).toBe(false)
-    expect(wrapper.get('[data-testid="edit-gwpool-shutdown-note"]').text()).toBe('admin.accounts.openai.gwpoolShutdownNote')
+    expect(wrapper.find('[data-testid="edit-openai-gwpool-section"]').exists()).toBe(false)
     await wrapper.get('[data-testid="edit-quality-guard-enabled"]').setValue(true)
     expect(wrapper.get<HTMLSelectElement>('[data-testid="edit-quality-guard-mode"]').element.value).toBe('')
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
@@ -585,6 +585,7 @@ describe('EditAccountModal', () => {
     account.type = 'oauth'
     account.extra = { openai_gwpool: true }
     const wrapper = mountModal(account)
+    expect(wrapper.get('[data-testid="edit-gwpool-shutdown-note"]').text()).toBe('admin.accounts.openai.gwpoolShutdownNote')
     expect(wrapper.text()).toContain('admin.accounts.openai.turnStateRelayPool')
     const plain = mountModal({ ...account, id: account.id + 1, extra: {} })
     expect(plain.text()).not.toContain('admin.accounts.openai.turnStateRelayPool')
@@ -1468,14 +1469,37 @@ describe('EditAccountModal', () => {
     wrapper.unmount()
   })
 
-  it('writes the account-level gateway pool config into extra', async () => {
+  it.each(['oauth', 'setup-token'])('hides inactive gateway pools and preserves saved settings for %s', async type => {
+    const account = buildAccount()
+    account.type = type
+    account.extra = {
+      openai_gwpool: false,
+      openai_gwpool_base_url: 'https://pool.example.test',
+      openai_gwpool_consumer_key: true,
+      openai_gwpool_stop_gateways: 7,
+      openai_gwpool_probe_timeout_s: 15,
+      openai_gwpool_continuous_wait: true
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    expect(wrapper.find('[data-testid="edit-openai-gwpool-section"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="edit-quality-guard-enabled"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="edit-turn-state-relay-enabled"]').exists()).toBe(true)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject(account.extra)
+  })
+
+  it('updates the gateway pool config for a previously enabled account', async () => {
     const account = buildAccount()
     account.type = 'oauth'
+    account.extra = { openai_gwpool: true, openai_gwpool_base_url: 'https://pool.example.test' }
     updateAccountMock.mockReset().mockResolvedValue(account)
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
 
     const wrapper = mountModal(account)
-    // 关着时地址与凭据的输入框不渲染。
+    // 保存前可以撤销关闭，不能让开关跟随表单值一起消失。
+    await wrapper.get('[data-testid="edit-openai-gwpool-enabled"]').setValue(false)
     expect(wrapper.find('[data-testid="edit-openai-gwpool-base-url"]').exists()).toBe(false)
     await wrapper.get('[data-testid="edit-openai-gwpool-enabled"]').setValue(true)
     await wrapper.get('[data-testid="edit-openai-gwpool-base-url"]').setValue('http://127.0.0.1:8099')
@@ -1486,6 +1510,11 @@ describe('EditAccountModal', () => {
     expect(extra?.openai_gwpool).toBe(true)
     expect(extra?.openai_gwpool_base_url).toBe('http://127.0.0.1:8099')
     expect(extra?.openai_gwpool_consumer_key).toBe('ck-fresh')
+    await wrapper.setProps({ account: { ...account, id: 2, extra: {} } })
+    expect(wrapper.find('[data-testid="edit-openai-gwpool-section"]').exists()).toBe(false)
+    updateAccountMock.mockClear()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(Object.keys(updateAccountMock.mock.calls[0][1].extra).filter(key => key.startsWith('openai_gwpool'))).toEqual([])
   })
 
   // consumer key 按密码类处理：已存的值后端脱敏成 true，页面不回显，留空 = 不修改。
@@ -1565,12 +1594,11 @@ describe('EditAccountModal', () => {
   it('writes the gateway pool knobs only when they differ from the defaults', async () => {
     const account = buildAccount()
     account.type = 'oauth'
+    account.extra = { openai_gwpool: true, openai_gwpool_base_url: 'https://pool.0102400.xyz' }
     updateAccountMock.mockReset().mockResolvedValue(account)
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
 
     const wrapper = mountModal(account)
-    await wrapper.get('[data-testid="edit-openai-gwpool-enabled"]').setValue(true)
-    await wrapper.get('[data-testid="edit-openai-gwpool-base-url"]').setValue('https://pool.0102400.xyz')
     await wrapper.get('[data-testid="edit-openai-gwpool-consumer-key"]').setValue('ck-fresh')
     // 「填到 sub2api 里的 base_url」提示：用户踩过 /a/xxxx 个人页面那个坑。
     expect(wrapper.get('[data-testid="edit-openai-gwpool-base-url-hint"]').text()).toBe(
@@ -1961,6 +1989,7 @@ describe('EditAccountModal', () => {
   it('keeps the backend message when no localized gateway pool mapping resolves', async () => {
     const account = buildAccount()
     account.type = 'oauth'
+    account.extra = { openai_gwpool: true, openai_gwpool_base_url: 'https://pool.0102400.xyz' }
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
     updateAccountMock.mockReset().mockRejectedValue({
       reason: 'GWPOOL_CONSUMER_KEY_REQUIRED',
@@ -1968,8 +1997,6 @@ describe('EditAccountModal', () => {
     })
 
     const wrapper = mountModal(account)
-    await wrapper.get('[data-testid="edit-openai-gwpool-enabled"]').setValue(true)
-    await wrapper.get('[data-testid="edit-openai-gwpool-base-url"]').setValue('https://pool.0102400.xyz')
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     await flushPromises()
 

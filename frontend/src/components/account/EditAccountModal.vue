@@ -2961,7 +2961,7 @@
           data-testid="edit-quality-guard-section"
         >
           <!-- 降智防护只给本地 OAuth / setup-token；CPR 只有下面的 turn-state 接力。 -->
-          <template v-if="accountSupportsGatewayPool">
+          <template v-if="isOpenAIOAuthLike">
             <label class="flex items-center justify-between gap-4">
               <span class="input-label mb-0">{{ t('admin.accounts.openai.qualityGuard') }}</span>
               <input v-model="qualityGuardEnabled" data-testid="edit-quality-guard-enabled" type="checkbox" class="h-4 w-4 rounded" />
@@ -2990,19 +2990,18 @@
               </template>
             </div>
           </template>
-          <div class="space-y-1" :class="{ 'border-t border-gray-200 pt-3 dark:border-dark-600': accountSupportsGatewayPool }">
+          <div class="space-y-1" :class="{ 'border-t border-gray-200 pt-3 dark:border-dark-600': isOpenAIOAuthLike }">
             <label class="flex items-center justify-between gap-4">
               <span class="input-label mb-0">{{ t('admin.accounts.openai.turnStateRelay') }}</span>
               <input v-model="turnStateRelayEnabled" data-testid="edit-turn-state-relay-enabled" type="checkbox" class="h-4 w-4 rounded" />
             </label>
             <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.openai.turnStateRelayHint') }}</p>
-            <p v-if="accountSupportsGatewayPool && openAIGwpoolEnabled" class="text-xs text-amber-600">{{ t('admin.accounts.openai.turnStateRelayPool') }}</p>
+            <p v-if="isOpenAIOAuthLike && openAIGwpoolEnabled" class="text-xs text-amber-600">{{ t('admin.accounts.openai.turnStateRelayPool') }}</p>
           </div>
         </div>
-        <!-- 网关池：Codex 推理面的路由 cookie（__cflb / __oailb）改由池子下发，顶掉按账号罐回放。
-             配置全在账号级：池子的 consumer key 是按账号发的。 -->
+        <!-- 网关池已停用，只给原先启用的账号保留维护和关闭入口。 -->
         <div
-          v-if="accountSupportsGatewayPool"
+          v-if="hasLegacyGatewayPool"
           class="space-y-3 rounded-lg border border-gray-200 p-4 dark:border-dark-600"
           data-testid="edit-openai-gwpool-section"
         >
@@ -4755,18 +4754,19 @@ const upstreamRequestIdHeader = ref('')
  */
 const cprOutboundProxy = computed(() => readCPROutboundProxy(props.account))
 
-// 网关池（extra.openai_gwpool / _base_url / _consumer_key）。范围与后端 IsOpenAIOAuthLike 一致：
-// 只有本地持 ChatGPT 凭据的账号才往 chatgpt.com 发推理请求。
-const accountSupportsGatewayPool = computed(
+// 与后端 IsOpenAIOAuthLike 一致，独立于网关池开关。
+const isOpenAIOAuthLike = computed(
   () => props.account?.platform === 'openai' && ['oauth', 'setup-token'].includes(props.account?.type || '')
 )
+// 依据已保存的状态，而非表单草稿：保存前仍可撤销关闭。
+const hasLegacyGatewayPool = computed(() => isOpenAIOAuthLike.value && props.account?.extra?.openai_gwpool === true)
 const accountSupportsTurnStateRelay = computed(
-  () => accountSupportsGatewayPool.value || (props.account?.platform === 'openai' && props.account?.type === 'cpr')
+  () => isOpenAIOAuthLike.value || (props.account?.platform === 'openai' && props.account?.type === 'cpr')
 )
-// Codex 客户端身份预设（extra.codex_client_profile）：范围同网关池；Spark 影子行跟母账号，不单独设。
+// Codex 客户端身份预设（extra.codex_client_profile）：Spark 影子行跟母账号，不单独设。
 const codexClientProfile = ref<CodexClientProfile | null>(null)
 const codexProfileView = ref<CodexClientProfileView | null>(null)
-const accountSupportsCodexClientProfile = computed(() => accountSupportsGatewayPool.value && !isSparkShadow.value)
+const accountSupportsCodexClientProfile = computed(() => isOpenAIOAuthLike.value && !isSparkShadow.value)
 const codexProfileUIShown = computed(() => accountSupportsCodexClientProfile.value && codexProfileView.value !== null)
 // 预设下拉里的「自定义 UA」项：与预设二选一，保存时只留选中的那个。
 const codexCustomUA = ref(false)
@@ -7266,7 +7266,7 @@ const handleSubmit = async () => {
           delete newExtra.codex_client_profile
         }
       }
-      if (accountSupportsGatewayPool.value) {
+      if (isOpenAIOAuthLike.value) {
         if (qualityGuardEnabled.value) {
           if (!qualityGuardMode.value) {
             appStore.showError(t('admin.accounts.openai.qualityGuardChoose'))
@@ -7282,6 +7282,9 @@ const handleSubmit = async () => {
           delete newExtra.openai_quality_guard_max_attempts
           delete newExtra.openai_quality_guard_interval_s
         }
+        for (const key of RETIRED_GWPOOL_EXTRA_KEYS) delete newExtra[key]
+      }
+      if (hasLegacyGatewayPool.value) {
         if (openAIGwpoolEnabled.value) {
           newExtra.openai_gwpool = true
         } else {
@@ -7299,7 +7302,6 @@ const handleSubmit = async () => {
         if (gwpoolConsumerKey) {
           newExtra.openai_gwpool_consumer_key = gwpoolConsumerKey
         }
-        for (const key of RETIRED_GWPOOL_EXTRA_KEYS) delete newExtra[key]
         if (openAIGwpoolEnabled.value && openAIGwpoolContinuousWait.value) {
           newExtra.openai_gwpool_continuous_wait = true
         } else {

@@ -20,7 +20,7 @@ from fixtures import tones, video
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gateway import Binding, Gateway, KEY_ENV, MIB, Staged, VIDEO, catalog_tools, endpoint, resolve
 from media import MediaError
-from sub2_mcp import Bridge, main
+from sub2_mcp import Bridge, MediaBudget, decoded_audio_estimate, main
 
 CODEX = types.Implementation(name="codex-mcp-client", version="fixture")
 CLAUDE = types.Implementation(name="claude-code", version="fixture")
@@ -257,7 +257,8 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.context = approval()
         for fields in ({"confirm": True}, {"cursor": "raw"}, {"cursor": CURSOR}, {"start": 3},
                        {"resolution": {"width": 44, "height": 44}}, {"deduplicate": "similar"},
-                       {"modalities": ["audio"], "audio_profile": "preview"}):
+                       {"modalities": ["audio"], "audio_profile": "preview"},
+                       {"modalities": ["audio"], "audio_format": "m4a"}):
             self.assertTrue((await self.call("video_view", **self.request, **fields)).isError)
         self.context.session.elicit_form.assert_not_awaited()
         self.assertEqual(len(self.received), 1)
@@ -278,6 +279,7 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         sound = await self.call("video_view", **self.request, modalities=["audio"])
         self.assertEqual([b.type for b in sound.content], ["text", "audio"])
         self.assertEqual(json.loads(sound.content[0].text)["audio_ranges_seconds"], [[0, 2]])
+        self.assertEqual(json.loads(sound.content[0].text)["decoded_audio_bytes_estimate"], 96000)
         meta_only = await self.call("video_view", **self.request, modalities=[])
         self.assertEqual(len(meta_only.content), 1)
         self.assertEqual(len(self.uploads), 1)
@@ -348,19 +350,50 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.call("video_view", **self.request, modalities=["audio"])).isError)
         self.assertFalse(self.calls)
 
-    async def test_replay_budget_includes_serialized_blocks(self):
+    async def test_media_budget_does_not_put_warnings_or_other_turns_in_context(self):
         out = await self.call("audio_read", source_ref=self.ref, audio_profile="preview")
         meta = json.loads(out.content[0].text)
         self.assertGreater(meta["media_bytes"], len(out.content[-1].data))
         self.assertLess(meta["media_bytes"], 86000)
         self.assertNotIn("media_warning", meta)
-        self.bridge.budget.total = MIB - 1
+        with patch("sys.stderr", io.StringIO()) as stderr:
+            for thread in ("first", "second"):
+                for i in range(3):
+                    self.context.meta = {"x-codex-turn-metadata": {"thread_id": thread, "turn_id": str(i)}}
+                    reply = await self.call("audio_read", source_ref=self.ref, audio_profile="stereo")
+                    self.assertNotIn("media_warning", reply.content[0].text)
+                    self.assertNotIn("process_media_bytes", reply.content[0].text)
+                self.assertEqual(len(stderr.getvalue().splitlines()), 1 if thread == "first" else 2)
+                self.assertNotIn(thread, stderr.getvalue())
+                self.assertNotIn(self.path.name, stderr.getvalue())
+        self.assertEqual(meta["audio_bytes"], meta["media_bytes"])
+        self.assertEqual(meta["decoded_audio_bytes_estimate"], 2 * 24000 * 2)
         cloud = await self.call("sound_generate_audio", caption={})
         self.assertEqual([b.type for b in cloud.content], ["text", "audio"])
-        warning = json.loads(cloud.content[0].text)
-        self.assertGreater(warning["process_media_bytes"], MIB)
-        self.assertIn("media_warning", warning)
+        self.assertNotIn("decoded_audio_bytes_estimate", json.loads(cloud.content[0].text))
         self.assertIsNone(cloud.structuredContent)
+
+    async def test_media_sizes_match_serialized_blocks_and_decoded_duration(self):
+        args = dict(source_ref=self.ref, modalities=["frames", "audio"])
+        wav = await self.call("video_view", **args, audio_format="wav")
+        compact = await self.call("video_view", **args, audio_format="m4a")
+        for reply in (wav, compact):
+            meta = json.loads(reply.content[0].text)
+            for kind in ("audio", "image"):
+                self.assertEqual(meta[kind + "_bytes"], sum(
+                    len(b.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8"))
+                    for b in reply.content if b.type == kind))
+            self.assertEqual(meta["media_bytes"], meta["image_bytes"] + meta["audio_bytes"])
+            self.assertEqual(meta["decoded_audio_bytes_estimate"], 96000)
+        self.assertLess(len(compact.content[-1].data), len(wav.content[-1].data) // 2)
+        self.assertIsNone(decoded_audio_estimate({"audio_ranges_seconds": [[0, 2], None]}, 2))
+        self.assertIsNone(decoded_audio_estimate({"audio_ranges_seconds": [[0, 2]]}, 2))
+        self.assertEqual(decoded_audio_estimate({"audio_ranges_seconds": [[0, 2], [4, 5]]}, 2), 144000)
+        budget = MediaBudget(64)
+        with patch("sub2_mcp.MAX_RESULT", 500):
+            with self.assertRaisesRegex(MediaError, "exceeds"):
+                budget.report(compact)
+        self.assertFalse(budget.totals)
 
     async def test_cancellation_not_swallowed_and_size_limit(self):
         async def cancel(request):

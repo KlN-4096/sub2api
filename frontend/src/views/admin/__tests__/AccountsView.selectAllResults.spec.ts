@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 
+import BulkEditAccountModal from '@/components/account/BulkEditAccountModal.vue'
 import AccountsView from '../AccountsView.vue'
 
 const {
@@ -166,6 +167,30 @@ describe('admin AccountsView select all filtered results', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.restoreAllMocks()
+  })
+
+  it('offers legacy pool settings only for a fully known, pool-only selection', async () => {
+    const items = makeAccounts(3).map(row => ({
+      ...row, platform: 'openai', extra: { openai_gwpool: row.id !== 2 }
+    }))
+    listAccounts.mockImplementation(async (_page: number, size: number) => ({
+      items: size === 1000 ? items : items.slice(0, 2), total: 3, page: 1, page_size: size, pages: 1
+    }))
+    const wrapper = mountView()
+    await flushPromises()
+    const modal = wrapper.getComponent(BulkEditAccountModal)
+    const rows = wrapper.findAll<HTMLInputElement>('[data-test="data-table"] input')
+    expect(modal.props('allUseGatewayPool')).toBe(false)
+    await rows[0].setValue(true)
+    expect(modal.props('allUseGatewayPool')).toBe(true)
+    await rows[1].setValue(true)
+    expect(modal.props('allUseGatewayPool')).toBe(false)
+    await wrapper.get('[data-test="select-all-results"]').trigger('click')
+    await flushPromises()
+    await rows[1].setValue(false)
+    expect(modal.props('accountIds')).toEqual([1, 3])
+    expect(modal.props('allUseGatewayPool')).toBe(false)
+    wrapper.unmount()
   })
 
   it.each([

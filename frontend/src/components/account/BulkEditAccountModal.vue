@@ -31,8 +31,8 @@
         </p>
       </div>
 
+      <GatewayPoolBulkSettings v-if="canEditLegacyGatewayPool" v-model="gatewayPoolExtra" />
       <!-- OpenAI passthrough -->
-      <GatewayPoolBulkSettings v-if="allOpenAIOAuth" v-model="gatewayPoolExtra" />
       <div
         v-if="allOpenAIPassthroughCapable"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -1727,6 +1727,7 @@ interface Props {
   accountIds: number[]
   selectedPlatforms: AccountPlatform[]
   selectedTypes: AccountType[]
+  allUseGatewayPool?: boolean
   target?: {
     mode: 'selected' | 'filtered'
     filters?: Record<string, unknown>
@@ -1793,6 +1794,14 @@ const allOpenAIOAuth = computed(() => {
     targetSelectedTypes.value.length > 0 &&
     targetSelectedTypes.value.every(t => t === 'oauth' || t === 'setup-token')
   )
+})
+
+// 筛选结果可能超出预览页，不能把旧池配置批量写到未启用的账号。
+const canEditLegacyGatewayPool = computed(() =>
+  targetMode.value === 'selected' && allOpenAIOAuth.value && props.allUseGatewayPool
+)
+watch(canEditLegacyGatewayPool, canEdit => {
+  if (!canEdit) gatewayPoolExtra.value = {}
 })
 
 // 严格 OAuth（不含 setup-token）：namespace 摊平兼容开关只对 OAuth 账号生效
@@ -2211,7 +2220,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     }
     return updates.extra as Record<string, unknown>
   }
-  if (allOpenAIOAuth.value) {
+  if (canEditLegacyGatewayPool.value) {
     for (const [key, value] of Object.entries(gatewayPoolExtra.value)) {
       // Empty secret input means keep each account's own key.
       if (key === 'openai_gwpool_consumer_key' && (typeof value !== 'string' || !value.trim())) continue
@@ -2524,7 +2533,7 @@ const handleSubmit = async () => {
   }
 
   const hasAnyFieldEnabled =
-    (allOpenAIOAuth.value && Object.keys(gatewayPoolExtra.value).length > 0) ||
+    (canEditLegacyGatewayPool.value && Object.keys(gatewayPoolExtra.value).length > 0) ||
     enableBaseUrl.value ||
     enableOpenAIPassthrough.value ||
     (enableOpenAIPassthroughModelFilter.value && allOpenAIPassthroughCapable.value) ||

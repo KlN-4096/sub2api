@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 import wave
 
+import av
 from jsonschema import validate, ValidationError
 from mcp import ClientSession, StdioServerParameters, stdio_client, types
 from PIL import Image
@@ -21,13 +22,31 @@ from fixtures import mp3, ntsc_video, tones, video
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from local_media_mcp import Library, audio_enabled, tools
-from media import MediaError, SAMPLE_RATE, repeated
+from media import MediaError, SAMPLE_RATE, repeated, select_overview
 
 
 def decode_audio(block):
+    if block.mimeType == "audio/mp4":
+        return decode_m4a(block, SAMPLE_RATE, 1)
     with wave.open(io.BytesIO(base64.b64decode(block.data, validate=True))) as wav:
         assert (wav.getnchannels(), wav.getframerate(), wav.getsampwidth()) == (1, SAMPLE_RATE, 2)
         return array("h", wav.readframes(wav.getnframes()))
+
+
+def decode_m4a(block, rate, channels):
+    assert block.mimeType == "audio/mp4"
+    raw = base64.b64decode(block.data, validate=True)
+    assert raw[4:12] == b"ftypM4A "
+    samples = array("h")
+    with av.open(io.BytesIO(raw)) as container:
+        assert len(container.streams) == 1
+        stream = container.streams.audio[0]
+        assert (stream.cctx.name, stream.cctx.sample_rate, stream.cctx.channels) == ("aac", rate, channels)
+        resampler = av.AudioResampler(format="s16", layout="mono" if channels == 1 else "stereo", rate=rate)
+        for frame in container.decode(stream):
+            for pcm in resampler.resample(frame):
+                samples.frombytes(memoryview(pcm.planes[0])[:pcm.samples * channels * 2])
+    return samples
 
 
 def frequency(samples):
@@ -117,7 +136,7 @@ class MediaTests(unittest.TestCase):
     def test_audio_profiles(self):
         lengths = {}
         for profile, rate, channels in (("preview", 16000, 1), ("standard", 24000, 1), ("stereo", 48000, 2)):
-            args = {"path": str(self.wav), "start": 1, "end": 2, "audio_profile": profile}
+            args = {"path": str(self.wav), "start": 1, "end": 2, "audio_profile": profile, "audio_format": "wav"}
             out = self.lib.read("audio_read", args)
             raw = base64.b64decode(out.content[-1].data, validate=True)
             lengths[profile] = len(raw) - 44
@@ -127,6 +146,52 @@ class MediaTests(unittest.TestCase):
             self.assertEqual(info(out)["audio_profile"], profile)
         self.assertEqual(lengths["standard"] * 4, lengths["stereo"])
         self.assertEqual(lengths["preview"] * 6, lengths["stereo"])
+
+    def test_m4a_auto_and_explicit_profiles(self):
+        ref = self.meta(self.wav)["source_ref"]
+        for profile, rate, channels in (("preview", 16000, 1), ("standard", 24000, 1), ("stereo", 48000, 2)):
+            with self.subTest(profile=profile):
+                args = dict(source_ref=ref, audio_profile=profile, start=0.125, end=5.125)
+                auto = self.lib.read("audio_read", args)
+                self.assertEqual(info(auto)["audio_format"], "wav" if channels == 2 else "m4a")
+                compact = self.lib.read("audio_read", {**args, "audio_format": "m4a"})
+                raw = self.lib.read("audio_read", {**args, "audio_format": "wav"})
+                self.assertLess(len(compact.content[-1].data), len(raw.content[-1].data) // 3)
+                self.assertEqual(info(compact)["audio_start_seconds"], 0.125)
+                self.assertEqual(info(compact)["audio_end_seconds"], 5.125)
+                samples = decode_m4a(compact.content[-1], rate, channels)
+                self.assertEqual(len(samples), rate * channels * 5)
+                for channel in range(channels):
+                    mono = samples[channel::channels]
+                    for start, expected in ((0.25, 440), (1.25, 880)):
+                        section = mono[round(start * rate):round((start + .5) * rate)]
+                        self.assertAlmostEqual(frequency(section) * rate / SAMPLE_RATE, expected, delta=6)
+
+    def test_auto_fallback_keeps_short_audio_and_never_claims_aac(self):
+        args = {"source_ref": self.meta(self.wav)["source_ref"]}
+        with patch("media._encode_m4a", side_effect=ValueError("no encoder")) as encode:
+            clip = self.lib.read("audio_read", {**args, "end": 0.25})
+            self.assertEqual(clip.content[-1].mimeType, "audio/wav")
+            encode.assert_not_called()
+            fallback = self.lib.read("audio_read", {**args, "end": 4})
+            self.assertEqual(info(fallback)["audio_format"], "wav")
+            self.assertEqual(len(decode_audio(fallback.content[-1])), 4 * SAMPLE_RATE)
+            with self.assertRaisesRegex(MediaError, "audio_format=wav"):
+                self.lib.read("audio_read", {**args, "audio_format": "m4a", "end": 4})
+
+    def test_repeated_probe_checks_identity_without_reusing_consent(self):
+        path = self.folder / "cache.wav"
+        tones(path)
+        first = self.meta(path)
+        with patch("local_media_mcp.inspect_file", side_effect=AssertionError("reparsed")):
+            second = self.meta(path)
+            self.assertNotEqual(first["source_ref"], second["source_ref"])
+            self.assertEqual(second["source_sample_rate_hz"], 16000)
+            self.assertEqual(second["source_channels"], 1)
+        tones(path, seconds=1)
+        self.assertEqual(self.meta(path)["duration_seconds"], 1)
+        with self.assertRaisesRegex(MediaError, "changed"):
+            self.lib.read("audio_read", {"source_ref": first["source_ref"]})
 
     def test_paging(self):
         args = {"source_ref": self.meta(self.mp4)["source_ref"], "fps": 12,
@@ -147,8 +212,13 @@ class MediaTests(unittest.TestCase):
             self.lib.read("video_view", args)
         args = {"path": str(self.wav)}
         first = self.lib.read("audio_read", args)
+        self.assertEqual(first.content[-1].mimeType, "audio/mp4")
+        self.assertEqual(len(decode_audio(first.content[-1])), 30 * SAMPLE_RATE)
         args["cursor"] = info(first)["next_cursor"]
+        with self.assertRaisesRegex(MediaError, "cursor"):
+            self.lib.read("audio_read", {**args, "audio_format": "wav"})
         second = self.lib.read("audio_read", args)
+        self.assertEqual(second.content[-1].mimeType, "audio/wav")
         self.assertNotIn("next_cursor", info(second))
         self.assertEqual(info(second)["audio_start_seconds"], 30)
         self.assertEqual(len(decode_audio(second.content[-1])), 2 * SAMPLE_RATE)
@@ -161,8 +231,42 @@ class MediaTests(unittest.TestCase):
                          [f"Frame at {i:.6f} s" for i in range(0, 20, 4)])
         self.assertGreater(frames(out)[-1].getpixel((10, 10))[2], 220)
         overview = self.view(file, modalities=["frames"])
-        self.assertEqual(len(frames(overview)), 12)
-        self.assertGreater(info(overview)["sampled_timestamps_seconds"][-1], 18)
+        self.assertEqual(len(frames(overview)), 2)
+        self.assertEqual(info(overview)["probe_count"], 24)
+        self.assertEqual(info(overview)["omitted_repeats"], 22)
+        self.assertEqual(info(overview)["sampling"], "adaptive")
+        self.assertLess(info(overview)["change_windows_seconds"][0][0], 1)
+        self.assertGreaterEqual(info(overview)["change_windows_seconds"][0][1], 1)
+        self.assertGreater(frames(overview)[-1].getpixel((10, 10))[2], 220)
+        grid = self.view(file, deduplicate="off")
+        self.assertEqual(len(frames(grid)), 12)
+        self.assertGreater(info(grid)["sampled_timestamps_seconds"][-1], 18)
+
+    def test_adaptive_overview_has_bounded_work_and_keeps_detail(self):
+        base = Image.new("RGB", (320, 180), "black")
+        change = base.copy()
+        change.putpixel((7, 11), (255, 255, 255))
+        selected = select_overview([(0, 0, base), (1, 1, base), (2, 2, change)], {})
+        self.assertEqual([p[0] for p in selected], [0, 2])
+        ref = self.meta(self.mp4)["source_ref"]
+        self.lib.sources[ref].meta.update(duration_seconds=7200, source_fps=60)
+        def fake_frames(source, roots, targets, end, size, crop, deadline):
+            for i, stamp in enumerate(targets):
+                color = "white" if i == 8 else (i * 10, i * 8, 0)
+                yield stamp, stamp, Image.new("RGB", (180, 100), color)
+        with patch("local_media_mcp.read_frames", side_effect=fake_frames) as read:
+            full = self.lib.read("video_view", {"source_ref": ref})
+            self.assertEqual(len(read.call_args.args[2]), 12)
+            self.assertNotIn("next_cursor", info(full))
+            short = self.lib.read("video_view", {"source_ref": ref, "end": 12})
+            self.assertEqual(len(read.call_args.args[2]), 24)
+            self.assertLessEqual(info(short)["frame_count"], 12)
+            self.assertIn(4, info(short)["sampled_timestamps_seconds"])
+            self.assertIn([3.5, 4], info(short)["change_windows_seconds"])
+            self.assertEqual(read.call_count, 2)
+        for options in ({"fps": 4}, {"resolution": 90}, {"crop": dict(x=5, y=5, width=72, height=60)}):
+            with patch("local_media_mcp.select_overview", side_effect=AssertionError("adaptive")):
+                self.view(self.mp4, **options)
 
     def test_small_frame_page_and_synchronized_audio(self):
         file = self.folder / "小图.mp4"
@@ -407,6 +511,13 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 self.assertGreater(len(decode_audio(out.content[-1])), SAMPLE_RATE)
                 audio = await session.call_tool("audio_read", {"source_ref": ref, "start": 1.25})
                 self.assertEqual(audio.content[-1].type, "audio")
+                compact = await session.call_tool("audio_read", {"source_ref": ref, "audio_format": "m4a",
+                                                                  "start": 0.25, "end": 1.75})
+                self.assertEqual(len(decode_m4a(compact.content[-1], SAMPLE_RATE, 1)), 36000)
+                self.assertEqual(info(compact)["decoded_audio_bytes_estimate"], 72000)
+                overview = await session.call_tool("video_view", {"source_ref": ref})
+                self.assertEqual(info(overview)["sampling"], "adaptive")
+                self.assertEqual(len(frames(overview)), 2)
                 bad = await session.call_tool("video_view", {"source_ref": ref, "fps": -1})
                 self.assertTrue(bad.isError)
                 bad = await session.call_tool("get_metadata", {"path": str(Path(tmp) / "wrong.mp4")})

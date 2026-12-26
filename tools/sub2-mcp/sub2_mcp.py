@@ -23,9 +23,9 @@ from gateway import Gateway, INVALID, KEY_ENV, MAX_RESULT, MIB, VIDEO, catalog_t
 from local_media_mcp import (
     INSTRUCTIONS, MAX_REFERENCES, MAX_WINDOW, Library, audio_enabled, result, text, tools,
 )
-from media import MediaError, check_video_upload, local_path, upload_bytes
+from media import SAMPLE_RATE, MediaError, check_video_upload, local_path, upload_bytes
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 DEFAULT_WARN_MIB = 64
 GUIDE = INSTRUCTIONS + (
     " Local mode never uploads the source; returned media enters the current conversation. "
@@ -35,31 +35,66 @@ GUIDE = INSTRUCTIONS + (
 )
 
 
+def decoded_audio_estimate(meta, count):
+    """Responses normalizes to mono PCM16. Never infer duration from compressed bytes."""
+    ranges = meta.get("audio_ranges_seconds")
+    if "audio_start_seconds" in meta:
+        ranges = [[meta["audio_start_seconds"], meta.get("audio_end_seconds")]]
+    if not isinstance(ranges, list) or len(ranges) != count:
+        return None
+    samples = 0
+    for pair in ranges:
+        if (not isinstance(pair, list) or len(pair) != 2
+                or not all(type(x) in (float, int) and 0 <= x < math.inf for x in pair)
+                or not 0 < pair[1] - pair[0] <= MAX_WINDOW):
+            return None
+        samples += round((pair[1] - pair[0]) * SAMPLE_RATE)
+    return samples * 2
+
+
 class MediaBudget:
-    """Count serialized media blocks, not raw file sizes or model tokens."""
+    """Track transport separately from model context; never insert a cumulative warning."""
 
     def __init__(self, warn_mib):
         self.warn = warn_mib * MIB
-        self.total = 0
+        self.totals = OrderedDict()
 
-    def report(self, reply):
+    def report(self, reply, thread=None, *, local=False):
         if reply.isError:
             return reply
-        size = sum(len(block.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8"))
-                   for block in reply.content if block.type in ("audio", "image"))
+        sizes = {"audio": 0, "image": 0}
+        clips = 0
+        for block in reply.content:
+            if block.type not in sizes:
+                continue
+            # Our encoder produces Base64, so its data never needs escaping.
+            # For gateway media measure the actual serialized block instead.
+            if local:
+                envelope = block.model_copy(update={"data": ""})
+                sizes[block.type] += len(block.data) + len(envelope.model_dump_json(
+                    by_alias=True, exclude_none=True).encode("utf-8"))
+            else:
+                sizes[block.type] += len(block.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8"))
+            clips += block.type == "audio"
+        size = sum(sizes.values())
         if not size:
             return reply
         if size > MAX_RESULT:
             raise MediaError("Media exceeds 20 MiB. Choose a shorter window or smaller frames.")
-        self.total += size
+        before = self.totals.pop(thread, 0)
+        if len(self.totals) >= MAX_REFERENCES:
+            self.totals.popitem(last=False)
+        self.totals[thread] = before + size
+        if before < self.warn <= before + size:
+            scope = "thread" if thread else "MCP session"
+            print(f"Sub2: returned {(before + size) / MIB:.1f} MiB of media in this {scope}. "
+                  "This is not the current context size.", file=sys.stderr)
         meta = json.loads(reply.content[0].text)
-        meta.update(media_bytes=size, process_media_bytes=self.total)
-        if self.total >= self.warn:
-            meta["media_warning"] = (
-                f"Sub2 MCP has returned {self.total / MIB:.1f} MiB in this process, not a context measurement. "
-                "Avoid loading the full history: pick short intervals, preview audio and small frames. "
-                "Tell the user before reading more; consider compacting or starting a fresh conversation."
-            )
+        meta.update(media_bytes=size, image_bytes=sizes["image"], audio_bytes=sizes["audio"])
+        if clips:
+            estimate = decoded_audio_estimate(meta, clips)
+            if estimate is not None:
+                meta["decoded_audio_bytes_estimate"] = estimate
         return result(meta, reply.content[1:])
 
 
@@ -140,12 +175,13 @@ class Bridge:
             self.files[ref] = staged
             return staged.file_id
 
-    async def official(self, context, args):
+    async def official(self, context, args, turn):
         if VIDEO not in self.remote:
             raise MediaError("Official video viewing is not granted for this session.")
-        if ("crop" in args or args.get("deduplicate", "off") != "off"
+        if ("crop" in args or args.get("deduplicate", "auto") not in ("off", "auto")
+                or args.get("audio_format", "auto") != "auto"
                 or isinstance(args.get("resolution"), dict) or args.get("audio_profile", "standard") != "standard"):
-            raise MediaError("Use local mode for crop, deduplication, exact sizes or audio profiles.")
+            raise MediaError("Use local mode for crop, deduplication, exact sizes or audio settings.")
         cursor = args.get("cursor")
         if cursor and not re.fullmatch(r"pg_[0-9a-f]{32}", cursor):
             raise MediaError("Use the next_cursor from the same official video selection.")
@@ -157,7 +193,6 @@ class Bridge:
             raise MediaError("Choose a valid time window within the selected source.")
         request = {k: args[k] for k in ("start", "end", "fps", "resolution", "cursor") if args.get(k) is not None}
         request["modalities"] = args.get("modalities", ["frames"])
-        turn = codex_turn(context)
         request["file_id"] = await self.stage(context, ref, source, cursor, turn)
         meta, media = await self.gateway.call(VIDEO, request, turn)
         public = {k: meta[k] for k in (
@@ -182,14 +217,17 @@ class Bridge:
             if (not Draft202012Validator(tool.inputSchema).is_valid(args)
                     or any(isinstance(v, float) and not math.isfinite(v) for v in args.values())):
                 raise MediaError("Invalid arguments. Check tools/list and keep paging arguments unchanged.")
+            turn = codex_turn(context)
+            local = False
             if name in self.remote:
-                meta, media = await self.gateway.call(name, args, codex_turn(context))
+                meta, media = await self.gateway.call(name, args, turn)
                 reply = result(meta, media)
             elif name == "video_view" and args.get("engine") == "official":
-                reply = await self.official(context, args)
+                reply = await self.official(context, args, turn)
             else:
+                local = True
                 reply = await self.local(self.library.read, name, args, self.with_audio)
-            return self.budget.report(reply)
+            return self.budget.report(reply, turn[0] if turn else None, local=local)
         except MediaError as exc:
             message = str(exc)
         except (OSError, av.FFmpegError, OverflowError):
@@ -264,7 +302,8 @@ def main():
     parser.add_argument("--root", action="append", default=[], help="Restrict local media folders (repeatable).")
     parser.add_argument("--mode", choices=("auto", "native", "claude"), default="auto",
                         help="Automatically detect the host, or use frames-only Claude compatibility.")
-    parser.add_argument("--warn-mib", type=int, default=DEFAULT_WARN_MIB, help="Cumulative media warning in MiB.")
+    parser.add_argument("--warn-mib", type=int, default=DEFAULT_WARN_MIB,
+                        help="Log once to stderr per thread (session if unknown), in MiB. Not a context limit.")
     transport = parser.add_mutually_exclusive_group()
     transport.add_argument("--local-only", action="store_true", help="Never load a provider or contact a gateway.")
     transport.add_argument("--gateway", help="Pin an HTTPS Sub2 API base; requires SUB2API_API_KEY.")

@@ -18,6 +18,7 @@ import tempfile
 import threading
 import wave
 
+import av
 from PIL import Image
 
 from fixtures import tones, video
@@ -108,7 +109,7 @@ def serve_fixture(clip, recording, model, mode, requests, errors):
                                       "modalities": ["frames", "audio"]})
                 elif len(requests) == 3:
                     item = tool_call(mode, "audio_read",
-                                     {"path": str(recording), "start": 1.0, "end": 1.5})
+                                     {"path": str(recording), "start": 1.0, "end": 5.0})
                 else:
                     item = dict(type="message", id="msg_done", role="assistant",
                                 content=[dict(type="output_text", text="LOOPBACK_OK")])
@@ -146,6 +147,7 @@ def verify(reqs, modalities):
         assert image.size == (86, 48), image.size
         assert image.getpixel((10, 10))[channel] > 215
     for block in audios:
+        assert block["audio_url"].startswith("data:audio/wav;base64,")
         data = base64.b64decode(block["audio_url"].split(",", 1)[1], validate=True)
         with wave.open(io.BytesIO(data)) as wav:
             assert wav.getnframes() >= 1.9 * wav.getframerate()
@@ -160,9 +162,12 @@ def verify(reqs, modalities):
     audio_files = [b for b in sound if isinstance(b, dict) and b.get("type") == "input_audio"]
     assert len(audio_files) == int("audio" in modalities), [summarize(b) for b in sound]
     for block in audio_files:
+        assert block["audio_url"].startswith("data:audio/mp4;base64,"), block["audio_url"][:32]
         data = base64.b64decode(block["audio_url"].split(",", 1)[1], validate=True)
-        with wave.open(io.BytesIO(data)) as wav:
-            assert wav.getnframes() == wav.getframerate() // 2
+        with av.open(io.BytesIO(data)) as clip:
+            stream = clip.streams.audio[0]
+            assert stream.cctx.name == "aac"
+            assert sum(f.samples for f in clip.decode(stream)) == 4 * 24000
     if "audio" not in modalities:
         assert "audio content omitted" in str(sound) and "data:audio/" not in str(sound)
     return len(images), len(audios), len(audio_files)
@@ -177,7 +182,7 @@ def run(codex, exe, profile):
         clip = work / "测试 video.mp4"
         video(clip, split=True)
         recording = work / "独立 声音.wav"
-        tones(recording)
+        tones(recording, seconds=5)
         catalog = home / "models.json"
         catalog.write_text(json.dumps(model_catalog(model, modalities, mode)), encoding="utf-8")
         reqs, errors = [], []
@@ -237,7 +242,7 @@ enabled = false
                                   proc.stdout.decode("utf-8", "replace")[-750:]))
         images, soundtrack, standalone = verify(reqs, modalities)
         print(f"PASS 127.0.0.1:{port} {model} {mode}: {images} images, {soundtrack} soundtrack, "
-              f"{standalone} standalone WAV; same session, 4 anonymous Responses requests")
+              f"{standalone} standalone M4A; same session, 4 anonymous Responses requests")
 
 
 if __name__ == "__main__":

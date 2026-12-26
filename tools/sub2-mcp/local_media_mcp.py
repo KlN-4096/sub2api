@@ -4,6 +4,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import json
 import math
+from pathlib import Path
 import re
 import secrets
 import time
@@ -12,9 +13,10 @@ import av
 from mcp import types
 
 from media import (
-    AUDIO_PROFILES, DECODE_SECONDS, MAX_FRAMES, MAX_LONG_SIDE, MAX_SHORT_SIDE, MIN_SAMPLES, SAMPLE_RATE,
-    MediaError, NoAudioSamples, check_source, encode_image, frame_capacity, inspect_file,
-    output_size, read_audio, read_frames, repeated,
+    AUDIO_PROFILES, DECODE_SECONDS, MAX_FRAMES, MAX_LONG_SIDE, MAX_OVERVIEW_PIXELS, MAX_SHORT_SIDE,
+    MIN_SAMPLES, OVERVIEW_PROBES, SAMPLE_RATE, SEEK_GAP, MediaError, NoAudioSamples, SourceChanged,
+    check_source, encode_image, frame_capacity, inspect_file, output_size, read_audio, read_frames,
+    repeated, select_overview,
 )
 
 MAX_AUDIO_SECONDS = 30
@@ -26,13 +28,15 @@ MIN_AUDIO_SECONDS = MIN_SAMPLES / SAMPLE_RATE
 TIME_EPSILON = 1e-8
 INSTRUCTIONS = (
     "Inspect only local media selected by the user. Call get_metadata once; reuse source_ref. "
-    "For an overview use modalities=['frames'] and omit fps. For a small detail, set crop in "
-    "the original displayed pixel coordinates before resizing. For quick action inspect a short "
-    "interval at higher fps and leave deduplicate off. Ask for audio only when audio_read is "
+    "Start with frames only and no fps. Reuse the overview; change_windows_seconds are sparse "
+    "hints, not exact cuts. For motion or sync inspect just the relevant interval at higher fps "
+    "with deduplicate off. Crop in original displayed pixels for details. Ask for audio only when audio_read is "
     "listed and the current model accepts audio. Read the actual media blocks, not a transcript. "
     "In code mode emit each block using text(b.text), image(b) or audio(b) according to b.type. "
     "If the host omits media, say what was unavailable; never invent what you saw or heard. "
-    "For the next page copy next_cursor and keep all other arguments unchanged."
+    "Choose preview for speech, standard for general listening, stereo with WAV for short fidelity checks; "
+    "the model may receive a downmix. "
+    "Copy next_cursor with unchanged arguments only when another page is useful."
 )
 
 
@@ -86,8 +90,8 @@ def tools(with_audio=True, official=False):
               "source_fps and audio availability, without uploading the source.",
               {"path": path}, ["path"]),
         _tool("video_view",
-              "Inspect a local video after get_metadata. Use ['frames'] for an overview or [] "
-              "for metadata. Up to 12 regular or 48 small images per page. Follow next_cursor "
+              "Inspect a local video after get_metadata. Default: adaptive visual overview; "
+              "[] for metadata. Up to 12 regular or 48 small images per page. Follow next_cursor "
               "for more. " + sound_hint,
               {"source_ref": ref, **window,
                "modalities": {"type": "array", "items": {"enum": modes},
@@ -101,9 +105,9 @@ def tools(with_audio=True, official=False):
                    "required": ["x", "y", "width", "height"],
                },
                "deduplicate": {
-                   "type": "string", "enum": ["off", "exact", "similar"], "default": "off",
-                   "description": "Group adjacent identical or nearly identical samples on this page. "
-                                  "Use off for subtle motion, timing, or small text.",
+                   "type": "string", "enum": ["auto", "off", "exact", "similar"], "default": "auto",
+                   "description": "Auto selects changes for default local overviews only. Off preserves "
+                                  "the grid. Exact/similar group adjacent repeats on this page.",
                },
                "resolution": {
                    "description": "Maximum short side in pixels, or exact width and height.",
@@ -125,16 +129,22 @@ def tools(with_audio=True, official=False):
     if with_audio:
         profile = {
             "type": "string", "enum": list(AUDIO_PROFILES), "default": "standard",
-            "description": "Local WAV: standard 24 kHz mono, preview 16 kHz mono for speech, "
-                           "stereo 48 kHz only for short spatial/quality checks. Does not request audio.",
+            "description": "Local: preview 16 kHz mono for speech, standard 24 kHz mono for effects, "
+                           "stereo 48 kHz for short music/spatial checks. Does not request audio.",
+        }
+        encoding = {
+            "type": "string", "enum": ["auto", "m4a", "wav"], "default": "auto",
+            "description": "Local: auto uses compact M4A/AAC except for short clips and stereo. "
+                           "Use wav for precise timing, fidelity, or if the client rejects M4A.",
         }
         view.inputSchema["properties"]["audio_profile"] = profile
+        view.inputSchema["properties"]["audio_format"] = encoding
         listed.append(_tool(
             "audio_read",
             "Listen to an audio file or video soundtrack. Provide either path or source_ref. "
-            "Returns original sound as mono WAV, not text. Up to 30 seconds per page. "
+            "Returns actual audio, not text. Up to 30 seconds per page. "
             "Use only if the model accepts audio. Follow next_cursor for more.",
-            {"path": path, "source_ref": ref, "audio_profile": profile, **window},
+            {"path": path, "source_ref": ref, "audio_profile": profile, "audio_format": encoding, **window},
         ))
     return listed
 
@@ -188,19 +198,28 @@ def _page(args, source, page) -> Page:
         raise MediaError("Audio-only file. Use audio_read.")
     if not images and not sound:
         raise MediaError("The source has no audio track.")
-    if not images and ("crop" in args or args.get("deduplicate", "off") != "off"):
+    if not images and ("crop" in args or args.get("deduplicate") in ("exact", "similar")):
         raise MediaError("Cropping and deduplication require the frames modality.")
     if sound and not images and span < MIN_AUDIO_SECONDS - TIME_EPSILON:
         raise MediaError("Audio needs at least 12.5 ms. Choose a longer interval.")
 
     page_span = min(span, MAX_AUDIO_SECONDS) if sound else span
     size = None
+    overview = False
     if images:
         size = output_size(source, args.get("resolution", DEFAULT_RESOLUTION), args.get("crop"))
-        fps = args.get("fps", min(2.0, MAX_FRAMES / span))
+        overview = (modes == ["frames"] and args.get("deduplicate", "auto") == "auto"
+                    and not any(key in args for key in ("fps", "resolution", "crop"))
+                    and math.prod(size) <= MAX_OVERVIEW_PIXELS)
+        # Only add probes between frames the decoder already needs to traverse.
+        # Do not double random seeks or scan the gaps of a long recording.
+        if overview and span <= MAX_FRAMES * SEEK_GAP:
+            fps = min(4.0, OVERVIEW_PROBES / span)
+        else:
+            fps = args.get("fps", min(2.0, MAX_FRAMES / span))
         if meta["source_fps"]:
             fps = min(fps, meta["source_fps"])
-        capacity = frame_capacity(size)
+        capacity = OVERVIEW_PROBES if overview else frame_capacity(size)
         page_span = min(page_span, capacity / fps)
     # Work relative to the requested start to avoid cancellation in the grid
     # arithmetic when a high-fps read starts many hours into a recording.
@@ -225,8 +244,11 @@ def _page(args, source, page) -> Page:
         last = max(1, math.ceil(right * fps - TIME_EPSILON))
         targets = [start + i / fps for i in range(first, min(last, first + capacity))
                    if start + i / fps < page_end]
-        metadata.update(sample_fps=fps, timestamp_basis="sample_grid_seconds",
-                        frame_size={"width": size[0], "height": size[1]})
+        metadata["frame_size"] = {"width": size[0], "height": size[1]}
+        if overview:
+            metadata.update(sampling="adaptive", probe_fps=fps, timestamp_basis="selected_probe_seconds")
+        else:
+            metadata.update(sample_fps=fps, timestamp_basis="sample_grid_seconds")
         if "crop" in args:
             metadata["crop"] = args["crop"]
     return Page(start + left, page_end, right < span, sound, size, targets, metadata)
@@ -234,6 +256,11 @@ def _page(args, source, page) -> Page:
 
 def _add_frames(blocks, metadata, frames, policy):
     """Collapse runs, retaining every sample timestamp and its source presentation time."""
+    overview = metadata.get("sampling") == "adaptive"
+    if overview:
+        frames = select_overview(frames, metadata)
+    if policy == "auto":
+        policy = "off"
     previous = None
     grid, pts, groups = [], [], []
     for stamp, actual, image in frames:
@@ -244,7 +271,7 @@ def _add_frames(blocks, metadata, frames, policy):
             continue
         previous = image
         groups.append(1)
-        mime, data = encode_image(image)
+        mime, data = encode_image(image, overview)
         blocks.extend((text(f"Frame at {stamp:.6f} s"),
                        types.ImageContent(type="image", mimeType=mime, data=data)))
     metadata.update(frame_count=len(groups), sampled_timestamps_seconds=grid,
@@ -273,6 +300,19 @@ class Library:
         self.sources.move_to_end(ref)
         return self.sources[ref]
 
+    def inspect(self, path):
+        # Reuse the probe, not an upload authorization or cursor. A fresh
+        # reference after expiry must still be usable for a new consent flow.
+        candidate = Path(path)
+        for source in reversed(self.sources.values()):
+            if source.path == candidate:
+                try:
+                    check_source(source, self.roots)
+                    return source
+                except SourceChanged:
+                    break
+        return inspect_file(path, self.roots)
+
     def read(self, name, args, with_audio=True):
         if name not in ("get_metadata", "video_view", "audio_read"):
             raise MediaError("Unknown media tool.")
@@ -295,7 +335,7 @@ class Library:
             del self.pages[cursor]
             ref, page = saved[2:]
         if not ref:
-            source = inspect_file(args["path"], self.roots)
+            source = self.inspect(args["path"])
             ref = remember(self.sources, source)
         else:
             source = self.source(ref)
@@ -317,16 +357,18 @@ class Library:
         if window.targets:
             frames = read_frames(source, self.roots, window.targets, window.end,
                                  window.size, args.get("crop"), deadline)
-            _add_frames(blocks, metadata, frames, args.get("deduplicate", "off"))
+            _add_frames(blocks, metadata, frames, args.get("deduplicate", "auto"))
         if window.sound:
             try:
                 profile = args.get("audio_profile", "standard")
-                a, b, data = read_audio(source, self.roots, window.start, window.end, deadline, profile)
+                a, b, mime, data = read_audio(source, self.roots, window.start, window.end, deadline,
+                                              profile, args.get("audio_format", "auto"))
                 blocks.extend((text(f"Audio [{a:.6f}, {b:.6f}) s"),
-                               types.AudioContent(type="audio", mimeType="audio/wav", data=data)))
+                               types.AudioContent(type="audio", mimeType=mime, data=data)))
                 rate, channels = AUDIO_PROFILES[profile]
                 metadata.update(audio_status="present", audio_start_seconds=a, audio_end_seconds=b,
-                                audio_profile=profile, sample_rate_hz=rate, channels=channels)
+                                audio_profile=profile, sample_rate_hz=rate, channels=channels,
+                                audio_format="m4a" if mime == "audio/mp4" else "wav")
             except NoAudioSamples:
                 metadata["audio_status"] = "no_samples_in_window"
             except (MediaError, av.FFmpegError) as exc:

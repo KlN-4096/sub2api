@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
@@ -111,7 +114,7 @@ func codexToolTurn(c *gin.Context, body []byte) service.CodexToolTurn {
 
 func (h *OpenAIGatewayHandler) codexToolAccess(c *gin.Context, turn service.CodexToolTurn, discovery bool) *service.CodexTools {
 	c.Header("Cache-Control", "no-store")
-	if c.GetHeader("Origin") != "" {
+	if len(c.Request.Header.Values("Origin")) != 0 {
 		response.Forbidden(c, "Browser origins are not supported")
 		return nil
 	}
@@ -184,6 +187,25 @@ func validToolRequest(body []byte) bool {
 	}
 }
 
+// Caddy keeps the public Host on its loopback hop. Only exempt the two HTTPS
+// front doors from the SDK's localhost-only Host check, never a client IP
+// derived from forwarded headers. The cn site rewrites Host to the main site.
+func codexToolLoopbackProxy(r *http.Request) bool {
+	local, _ := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if local == nil || !local.IP.IsLoopback() || err != nil || !peer.Addr().IsLoopback() {
+		return false
+	}
+	proto, forwarded := r.Header.Values("X-Forwarded-Proto"), r.Header.Values("X-Forwarded-Host")
+	if len(proto) != 1 || proto[0] != "https" || len(forwarded) != 1 {
+		return false
+	}
+	const main, cn = "sub.klno.top", "cn.sub.klno.top"
+	host := strings.TrimSuffix(strings.ToLower(r.Host), ":443")
+	original := strings.TrimSuffix(strings.ToLower(forwarded[0]), ":443")
+	return (host == main && (original == main || original == cn)) || (host == cn && original == cn)
+}
+
 // CodexTools is stateless: no shared server-side client sessions, no upstream
 // session IDs, and no cached authorization across HTTP requests.
 func (h *OpenAIGatewayHandler) CodexTools(c *gin.Context) {
@@ -241,7 +263,11 @@ func (h *OpenAIGatewayHandler) CodexTools(c *gin.Context) {
 		}
 	})
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
-		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+		&mcp.StreamableHTTPOptions{
+			Stateless:                  true,
+			JSONResponse:               true,
+			DisableLocalhostProtection: codexToolLoopbackProxy(c.Request),
+		})
 	req := c.Request.WithContext(ctx)
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	handler.ServeHTTP(c.Writer, req)
