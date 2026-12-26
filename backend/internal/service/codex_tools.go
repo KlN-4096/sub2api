@@ -88,8 +88,8 @@ func (t *CodexTools) MediaOwner() (openaivideo.OwnerHash, bool) {
 	if !slices.Contains(t.grant.Tools, videoViewTool) {
 		return openaivideo.OwnerHash{}, false
 	}
-	// Separate namespace from Responses files. A new key for the same
-	// user must also be explicitly granted video access on this account.
+	// Separate namespace from Responses files, bound to the gateway user
+	// and the exact upstream member selected for this request.
 	return openaivideo.AppMediaOwner(t.grant.UserID, t.grant.AccountID, t.grant.MemberHash)
 }
 
@@ -101,6 +101,10 @@ func (t *CodexTools) Acquire(ctx context.Context) (func(), error) {
 	user, err := s.AcquireUserSlot(ctx, t.key.UserID, t.key.User.Concurrency)
 	if err != nil || !user.Acquired {
 		return nil, ErrCodexToolBusy
+	}
+	if t.account == nil {
+		// Follow-mode discovery is local and must not occupy an arbitrary account.
+		return user.ReleaseFunc, nil
 	}
 	account, err := s.AcquireAccountSlot(ctx, t.account.ID, t.account.Concurrency)
 	if err != nil || !account.Acquired {
@@ -114,18 +118,24 @@ func (t *CodexTools) Acquire(ctx context.Context) (func(), error) {
 }
 
 func (t *CodexTools) List(ctx context.Context) (*mcp.ListToolsResult, error) {
-	remote, err := t.remote(ctx)
-	if err != nil {
-		return nil, err
-	}
-	catalog, err := t.catalog(ctx, remote)
-	if err != nil {
-		return nil, err
+	var catalog map[string]openaivideo.AppTool
+	if t.account != nil {
+		remote, err := t.remote(ctx)
+		if err != nil {
+			return nil, err
+		}
+		catalog, err = t.catalog(ctx, remote)
+		if err != nil {
+			return nil, err
+		}
+		if !t.grantCurrent(ctx) {
+			return nil, ErrCodexToolDenied
+		}
 	}
 	out := &mcp.ListToolsResult{Tools: []*mcp.Tool{}}
 	resources := false
 	for _, name := range t.grant.Tools {
-		if p, ok := codexToolPolicies[name]; ok && p.available(catalog[p.upstream]) {
+		if p, ok := codexToolPolicies[name]; ok && (t.account == nil || p.available(catalog[p.upstream])) {
 			out.Tools = append(out.Tools, p.tool)
 			resources = resources || p.kind != ""
 		}
@@ -141,13 +151,17 @@ func toolFailure(message string) *mcp.CallToolResult {
 }
 
 func (t *CodexTools) grantCurrent(ctx context.Context) bool {
-	g, err := t.repo.CodexToolGrant(ctx, t.grant.KeyID)
-	return err == nil && g != nil && g.Revision == t.grant.Revision
+	current, err := t.gateway.AuthorizeCodexTools(ctx, t.key, t.turn, false)
+	return err == nil && current.grant.AccountID == t.grant.AccountID &&
+		current.grant.Revision == t.grant.Revision && current.grant.PinRevision == t.grant.PinRevision
 }
 
 // Call records even rejected requests using a fixed tool label, never a
 // caller-controlled string. Finish the audit even if the client disconnects.
 func (t *CodexTools) Call(ctx context.Context, name string, raw json.RawMessage) (out *mcp.CallToolResult) {
+	if t.account == nil {
+		return toolFailure("No upstream was selected for this turn.")
+	}
 	p, known := codexToolPolicies[name]
 	local := name == myResourcesTool
 	if !known && !local {
@@ -167,7 +181,7 @@ func (t *CodexTools) Call(ctx context.Context, name string, raw json.RawMessage)
 		}
 	}()
 	if !local && (!known || !slices.Contains(t.grant.Tools, name)) {
-		return toolFailure("Tool not available to this key.")
+		return toolFailure("Tool not enabled for the selected upstream.")
 	}
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{}`)
@@ -209,7 +223,7 @@ func (t *CodexTools) Call(ctx context.Context, name string, raw json.RawMessage)
 		token, _ := args["cursor"].(string)
 		delete(args, "cursor")
 		selection, _ := json.Marshal(args) // decoded JSON, closed schema, sorted keys
-		scope := openaivideo.AppPageScope{FileID: fileID, KeyID: t.grant.KeyID, Revision: t.grant.Revision, Selection: string(selection)}
+		scope := openaivideo.AppPageScope{FileID: fileID, KeyID: t.grant.KeyID, Revision: t.grant.Revision + ":" + t.grant.PinRevision, Selection: string(selection)}
 		page = &codexVideoPage{save: func(next openaivideo.AppPageState) string {
 			return store.SaveAppPage(videoOwner, scope, next)
 		}}

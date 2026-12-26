@@ -40,6 +40,25 @@ class Binding:
     key: str = field(repr=False)
 
 
+def codex_turn(context):
+    """Take only the two correlation IDs from this call, never from model arguments."""
+    meta = getattr(context, "meta", None)
+    if isinstance(meta, types.RequestParams.Meta):
+        meta = meta.model_dump(by_alias=True, exclude_none=True)
+    entry = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
+    if isinstance(entry, str):
+        try:
+            entry = json.loads(entry)
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(entry, dict):
+        return None
+    ids = entry.get("thread_id"), entry.get("turn_id")
+    if all(isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", x) for x in ids):
+        return ids
+    return None
+
+
 def endpoint(value, explicit=False):
     if not isinstance(value, str) or not value.isascii() or re.search(r"[\x00-\x20\x7f\\%?#@]", value):
         return None
@@ -178,14 +197,17 @@ class Gateway:
             raise MediaError("No Sub2 provider configured for this session.")
         return self.bound
 
-    async def post(self, path, *, limit, timeout, **body):
+    async def post(self, path, *, limit, timeout, turn=None, **body):
         target = self.current()
         # Build a fresh request: no cookies, redirects, proxy variables or
         # caller-controlled headers, including when a server responds Set-Cookie.
-        req = httpx.Request("POST", target.base + path, headers={
+        headers = {
             "Authorization": "Bearer " + target.key, "Accept": "application/json, text/event-stream",
             "Accept-Encoding": "identity", "MCP-Protocol-Version": "2025-06-18",
-        }, **body)
+        }
+        if turn:
+            headers["X-Sub2-Thread-Id"], headers["X-Sub2-Turn-Id"] = turn
+        req = httpx.Request("POST", target.base + path, headers=headers, **body)
         if path == "/mcp" and len(req.content) > MIB:
             raise MediaError("Sub2 tool input exceeds 1 MiB. Split the operation.")
         try:
@@ -193,7 +215,10 @@ class Gateway:
                 resp = await self.http.send(req, stream=True, follow_redirects=False)
                 try:
                     if resp.status_code in (401, 403):
-                        raise MediaError("Sub2 denied access. Check the selected key and its tool grant.")
+                        raise MediaError("Sub2 denied access. Check the gateway key, group and upstream tool settings.")
+                    if resp.status_code == 409:
+                        raise MediaError("No matching Codex turn. Use the same Sub2 key as the conversation "
+                                         "or ask the administrator to pin a tool upstream for this group.")
                     if resp.status_code != 200:
                         raise MediaError(f"Sub2 returned HTTP {resp.status_code}. Do not automatically retry.")
                     if (resp.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json"
@@ -215,19 +240,19 @@ class Gateway:
         except (ValueError, RecursionError):
             raise MediaError(INVALID) from None
 
-    async def rpc(self, method, params):
+    async def rpc(self, method, params, turn=None):
         n = next(self.ids)
         listing = method == "tools/list"
         response = await self.post("/mcp", limit=MIB if listing else MAX_RESULT,
-                                   timeout=10 if listing else 245,
+                                   timeout=10 if listing else 245, turn=turn,
                                    json={"jsonrpc": "2.0", "id": n, "method": method, "params": params})
         if (response.get("jsonrpc") != "2.0" or response.get("id") != n or "error" in response
                 or not isinstance(response.get("result"), dict)):
             raise MediaError(INVALID)
         return response["result"]
 
-    async def upload(self, file):
-        receipt = await self.post("/mcp/files", limit=8192, timeout=45,
+    async def upload(self, file, turn=None):
+        receipt = await self.post("/mcp/files", limit=8192, timeout=45, turn=turn,
                                   data={"purpose": "user_data"}, files={"file": file})
         file_id = receipt.get("id")
         expires = receipt.get("expires_at")
@@ -237,10 +262,10 @@ class Gateway:
             raise MediaError(INVALID)
         return Staged(file_id, expires)
 
-    async def call(self, name, args):
+    async def call(self, name, args, turn=None):
         if name not in REMOTE_NAMES:
             raise MediaError("Unknown Sub2 tool.")
-        reply = await self.rpc("tools/call", {"name": name, "arguments": args})
+        reply = await self.rpc("tools/call", {"name": name, "arguments": args}, turn)
         if reply.get("isError"):
             raise MediaError("Sub2 rejected the tool request. Check grant, resource ownership and arguments. "
                              "Do not automatically retry or switch engines.")

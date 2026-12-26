@@ -156,7 +156,33 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 	if account == nil {
 		return service.ErrAccountNilInput
 	}
+	defaults, eligible := service.DefaultCodexToolGrant(account)
+	if !eligible {
+		return insertAccountRecord(ctx, client, account)
+	}
+	// Account and initial policy must commit together. Group-aware creation
+	// and imports may already own the transaction.
+	tx, err := client.Tx(ctx)
+	if err == nil {
+		defer func() { _ = tx.Rollback() }()
+		client = tx.Client()
+	} else if !errors.Is(err, dbent.ErrTxStarted) {
+		return err
+	}
+	if err := insertAccountRecord(ctx, client, account); err != nil {
+		return err
+	}
+	defaults.AccountID = account.ID
+	if err := saveCodexToolGrants(ctx, client, []service.CodexToolGrant{defaults}); err != nil {
+		return err
+	}
+	if tx != nil {
+		return tx.Commit()
+	}
+	return nil
+}
 
+func insertAccountRecord(ctx context.Context, client *dbent.Client, account *service.Account) error {
 	builder := client.Account.Create().
 		SetName(account.Name).
 		SetNillableNotes(account.Notes).

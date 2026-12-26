@@ -456,6 +456,18 @@ func (r *videoRouteUserRepo) DeductBalance(context.Context, int64, float64) erro
 
 type videoRouteStickyCache struct {
 	service.GatewayCache
+	turns sync.Map
+}
+
+func (c *videoRouteStickyCache) StoreCodexToolTurn(_ context.Context, key, value string, _ time.Duration) error {
+	c.turns.Store(key, value)
+	return nil
+}
+
+func (c *videoRouteStickyCache) GetCodexToolTurn(_ context.Context, key string) (string, error) {
+	v, _ := c.turns.Load(key)
+	value, _ := v.(string)
+	return value, nil
 }
 
 func (c *videoRouteStickyCache) GetSessionAccountID(context.Context, int64, string) (int64, error) {

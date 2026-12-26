@@ -1254,7 +1254,34 @@ export async function retryGatewayPool(id: number): Promise<{ state: 'cleared' }
   return data
 }
 
+export interface CodexToolSettings {
+  accounts: {
+    id: number
+    name: string
+    eligible: boolean
+    configured: boolean
+    stale: boolean
+    tools: string[]
+  }[]
+  available: string[]
+  recent: {
+    user_id: number
+    key_id: number
+    account_id: number
+    tool: string
+    status: string
+    created_at: string
+  }[]
+}
+
 export const accountsAPI = {
+  async getCodexTools(ids: number[]): Promise<CodexToolSettings> {
+    const { data } = await apiClient.post<CodexToolSettings>('/admin/accounts/codex-tools/preview', { account_ids: ids })
+    return data
+  },
+  async setCodexTools(ids: number[], tools: string[]): Promise<void> {
+    await apiClient.put('/admin/accounts/codex-tools', { account_ids: ids, tools })
+  },
   discoverCPR,
   retryGatewayPool,
   list,

@@ -1001,6 +1001,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	turnLifecycle := newOpenAIWSPassthroughTurnLifecycle(true)
 	var activeTiming atomic.Pointer[openAIWSOutputTiming]
 	noteTurn := func(turn int, startedAt time.Time, frame, projected []byte) {
+		if hooks != nil && hooks.BindToolTurn != nil {
+			hooks.BindToolTurn(turn, frame)
+		}
 		handshakeState := ""
 		if turn == 1 {
 			handshakeState = extractOpenAICodexTurnState(headers)

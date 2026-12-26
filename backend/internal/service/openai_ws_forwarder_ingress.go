@@ -547,7 +547,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	// Parsing a rejected request must not change the defaults of a retry.
-	commitClientPayload := func(payload openAIWSClientPayload) {
+	commitClientPayload := func(turn int, payload openAIWSClientPayload) {
+		if hooks != nil && hooks.BindToolTurn != nil {
+			hooks.BindToolTurn(turn, payload.rawForHash)
+		}
 		ingressSessionOriginalModel = payload.originalModel
 		activeTurnMetadata, activeWindowID = payload.turnMetadata, payload.windowID
 		if account.IsOpenAIOAuthLike() {
@@ -837,7 +840,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				continue
 			}
-			commitClientPayload(currentBridgePayload)
+			commitClientPayload(turn, currentBridgePayload)
 			if contextWindowBoundary.Changed {
 				historyLost = false
 				logOpenAIWSModeInfo(
@@ -1836,7 +1839,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return err
 		}
 	}
-	commitClientPayload(firstPayload)
+	commitClientPayload(turn, firstPayload)
 	for {
 		boundaryPayload, contextWindowBoundary, boundaryErr := normalizeOpenAIWSContextWindowBoundary(
 			currentPayload,
@@ -2348,7 +2351,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			}
 			nextPayload = parsed
-			commitClientPayload(nextPayload)
+			commitClientPayload(turn, nextPayload)
 			break
 		}
 		nextRoutingFields := gjson.GetManyBytes(nextPayload.payloadRaw, "model", "service_tier")

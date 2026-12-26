@@ -19,13 +19,13 @@ from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-from gateway import Gateway, INVALID, KEY_ENV, MAX_RESULT, MIB, VIDEO, catalog_tools, endpoint, resolve
+from gateway import Gateway, INVALID, KEY_ENV, MAX_RESULT, MIB, VIDEO, catalog_tools, codex_turn, endpoint, resolve
 from local_media_mcp import (
     INSTRUCTIONS, MAX_REFERENCES, MAX_WINDOW, Library, audio_enabled, result, text, tools,
 )
 from media import MediaError, check_video_upload, local_path, upload_bytes
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 DEFAULT_WARN_MIB = 64
 GUIDE = INSTRUCTIONS + (
     " Local mode never uploads the source; returned media enters the current conversation. "
@@ -120,7 +120,7 @@ class Bridge:
         # table mutations on a single worker, even after a cancelled request.
         return await asyncio.get_running_loop().run_in_executor(self.worker, fn, *args)
 
-    async def stage(self, context, ref, source, cursor):
+    async def stage(self, context, ref, source, cursor, turn):
         async with self.upload_lock:
             target = self.gateway.current()
             await self.local(check_video_upload, source, self.options.root)
@@ -134,7 +134,7 @@ class Bridge:
                 if not await ask_upload(context, source, target.base):
                     raise MediaError("Upload not approved or form unavailable. No file sent. Use local mode.")
             file = await self.local(upload_bytes, source, self.options.root)
-            staged = await self.gateway.upload(file)
+            staged = await self.gateway.upload(file, turn)
             if len(self.files) >= MAX_REFERENCES:
                 self.files.popitem(last=False)
             self.files[ref] = staged
@@ -157,8 +157,9 @@ class Bridge:
             raise MediaError("Choose a valid time window within the selected source.")
         request = {k: args[k] for k in ("start", "end", "fps", "resolution", "cursor") if args.get(k) is not None}
         request["modalities"] = args.get("modalities", ["frames"])
-        request["file_id"] = await self.stage(context, ref, source, cursor)
-        meta, media = await self.gateway.call(VIDEO, request)
+        turn = codex_turn(context)
+        request["file_id"] = await self.stage(context, ref, source, cursor, turn)
+        meta, media = await self.gateway.call(VIDEO, request, turn)
         public = {k: meta[k] for k in (
             "width", "height", "duration_seconds", "source_fps", "fps", "start", "end", "has_audio",
             "start_seconds", "end_seconds", "window_seconds", "audio_status",
@@ -182,7 +183,7 @@ class Bridge:
                     or any(isinstance(v, float) and not math.isfinite(v) for v in args.values())):
                 raise MediaError("Invalid arguments. Check tools/list and keep paging arguments unchanged.")
             if name in self.remote:
-                meta, media = await self.gateway.call(name, args)
+                meta, media = await self.gateway.call(name, args, codex_turn(context))
                 reply = result(meta, media)
             elif name == "video_view" and args.get("engine") == "official":
                 reply = await self.official(context, args)

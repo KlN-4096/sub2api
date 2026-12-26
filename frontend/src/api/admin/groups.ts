@@ -470,7 +470,20 @@ export async function getCapacitySummary(): Promise<
   return data
 }
 
+export interface CodexToolRouteSettings {
+  account_id: number
+  stale: boolean
+  accounts: { id: number; name: string }[]
+}
+
 export const groupsAPI = {
+  async getCodexToolRoute(id: number): Promise<CodexToolRouteSettings> {
+    const { data } = await apiClient.get<CodexToolRouteSettings>(`/admin/groups/${id}/codex-tools`)
+    return data
+  },
+  async setCodexToolRoute(id: number, accountID: number): Promise<void> {
+    await apiClient.put(`/admin/groups/${id}/codex-tools`, { account_id: accountID })
+  },
   list,
   getAll,
   getByPlatform,

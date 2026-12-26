@@ -19,13 +19,14 @@ var (
 	ErrCodexToolDenied      = errors.New("access to Codex tools not granted")
 	ErrCodexToolUnavailable = errors.New("unable to access Codex tools")
 	ErrCodexToolBusy        = errors.New("no capacity for Codex tools")
+	ErrCodexToolTurnMissing = errors.New("no matching Codex conversation turn")
 )
 
-// The grant belongs to a key, but ownership belongs to the gateway user.
-// Never serialize an internal grant as an admin or MCP response.
+// Only the member, revision and tool selection are persisted per account.
+// Caller fields are populated from the authenticated request, never the client.
 type CodexToolGrant struct {
 	KeyID, UserID, GroupID, AccountID int64
-	MemberHash, Revision              string
+	MemberHash, Revision, PinRevision string
 	Tools                             []string
 }
 
@@ -36,6 +37,7 @@ type CodexToolResource struct {
 }
 
 type CodexToolCall struct {
+	KeyID     int64     `json:"key_id"`
 	UserID    int64     `json:"user_id"`
 	AccountID int64     `json:"account_id"`
 	Tool      string    `json:"tool"`
@@ -44,8 +46,10 @@ type CodexToolCall struct {
 }
 
 type CodexToolRepository interface {
-	CodexToolGrant(context.Context, int64) (*CodexToolGrant, error)
-	SetCodexToolGrant(context.Context, CodexToolGrant) error
+	CodexToolGrants(context.Context, []int64) (map[int64]CodexToolGrant, error)
+	SetCodexToolGrants(context.Context, []CodexToolGrant) error
+	CodexToolRoute(context.Context, int64) (CodexToolRoute, error)
+	SetCodexToolRoute(context.Context, int64, CodexToolRoute) error
 	OwnsCodexToolResource(context.Context, CodexToolGrant, string, string) (bool, error)
 	ListCodexToolResources(context.Context, CodexToolGrant, []string) ([]CodexToolResource, error)
 	StartCodexToolCall(context.Context, CodexToolGrant, string) (int64, error)
@@ -54,16 +58,17 @@ type CodexToolRepository interface {
 }
 
 type CodexToolAccount struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
+	ID         int64    `json:"id"`
+	Name       string   `json:"name"`
+	Eligible   bool     `json:"eligible"`
+	Configured bool     `json:"configured"`
+	Stale      bool     `json:"stale"`
+	Tools      []string `json:"tools"`
 }
 
 type CodexToolSettings struct {
 	Accounts  []CodexToolAccount `json:"accounts"`
 	Available []string           `json:"available"`
-	AccountID int64              `json:"account_id"`
-	Tools     []string           `json:"tools"`
-	Stale     bool               `json:"stale"`
 	Recent    []CodexToolCall    `json:"recent"`
 }
 
@@ -78,12 +83,11 @@ func validToolKey(k *APIKey) bool {
 		k.Group.Platform == PlatformOpenAI && k.Group.IsActive() && k.User.IsActive() && k.IsActive()
 }
 
-func (s *OpenAIGatewayService) toolMember(k *APIKey, a *Account) string {
-	if !validToolKey(k) || a == nil || a.ID <= 0 || !a.IsActive() || !a.Schedulable ||
-		!a.matchesSchedulingGroup(k.GroupID) || !a.IsOpenAIOAuth() || a.IsShadow() ||
+func codexToolMember(a *Account) string {
+	if a == nil || !a.IsActive() || !a.Schedulable || !a.IsOpenAIOAuth() || a.IsShadow() ||
 		a.IsOpenAIAgentIdentity() || a.IsOpenAIPersonalAccessToken() || a.UsesGatewayPool() ||
-		a.UsesOpenAIRawRelay() || s.IsOpenAIOAuthRoutedToPlugin(a) || a.IsCodexCLIOnlyEnabled() ||
-		(k.Group.RequirePrivacySet && !a.IsPrivacySet()) || strings.TrimSpace(a.GetChatGPTAccountID()) == "" {
+		a.UsesOpenAIRawRelay() || a.IsCodexCLIOnlyEnabled() ||
+		strings.TrimSpace(a.GetOpenAIAccessToken()) == "" || strings.TrimSpace(a.GetChatGPTAccountID()) == "" {
 		return ""
 	}
 	member, err := gatewayPoolMemberIdentity(a)
@@ -93,39 +97,90 @@ func (s *OpenAIGatewayService) toolMember(k *APIKey, a *Account) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(member)))
 }
 
-func (s *OpenAIGatewayService) CodexToolSettings(ctx context.Context, k *APIKey) (*CodexToolSettings, error) {
-	repo := s.codexToolRepo()
-	if repo == nil || k == nil {
+func (s *OpenAIGatewayService) eligibleToolMember(a *Account) string {
+	if member := codexToolMember(a); member != "" && !s.IsOpenAIOAuthRoutedToPlugin(a) {
+		return member
+	}
+	return ""
+}
+
+func (s *OpenAIGatewayService) toolMember(k *APIKey, a *Account) string {
+	if !validToolKey(k) || a == nil || a.ID <= 0 || !a.matchesSchedulingGroup(k.GroupID) ||
+		(k.Group.RequirePrivacySet && !a.IsPrivacySet()) {
+		return ""
+	}
+	return s.eligibleToolMember(a)
+}
+
+func availableCodexTools() []string {
+	return slices.Sorted(maps.Keys(codexToolPolicies))
+}
+
+// DefaultCodexToolGrant is only used at creation. Persist a snapshot of the
+// allowlist: later releases, edits and reauthorizations must not add grants.
+func DefaultCodexToolGrant(a *Account) (CodexToolGrant, bool) {
+	member := codexToolMember(a)
+	if member == "" {
+		return CodexToolGrant{}, false
+	}
+	return CodexToolGrant{MemberHash: member, Revision: uuid.NewString(), Tools: availableCodexTools()}, true
+}
+
+const maxCodexToolBatch = 500
+
+func (s *OpenAIGatewayService) codexToolAccounts(ctx context.Context, ids []int64) ([]*Account, error) {
+	if len(ids) == 0 || len(ids) > maxCodexToolBatch {
+		return nil, ErrCodexToolDenied
+	}
+	if s.codexToolRepo() == nil {
 		return nil, ErrCodexToolUnavailable
 	}
-	g, err := repo.CodexToolGrant(ctx, k.ID)
+	seen := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if id <= 0 || seen[id] {
+			return nil, ErrCodexToolDenied
+		}
+		seen[id] = true
+	}
+	accounts, err := s.accountRepo.GetByIDs(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
-	out := &CodexToolSettings{
-		Accounts: []CodexToolAccount{}, Tools: []string{}, Stale: g != nil,
-		Available: slices.Sorted(maps.Keys(codexToolPolicies)),
+	if len(accounts) != len(ids) {
+		return nil, ErrCodexToolDenied
 	}
-	out.Recent, err = repo.RecentCodexToolCalls(ctx, k.ID)
-	if err != nil || !validToolKey(k) {
-		return out, err
-	}
-	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, k.GroupID, []string{PlatformOpenAI}, false)
+	return accounts, nil
+}
+
+func (s *OpenAIGatewayService) CodexToolSettings(ctx context.Context, ids []int64) (*CodexToolSettings, error) {
+	accounts, err := s.codexToolAccounts(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
-	for i := range accounts {
-		a := &accounts[i]
-		member := s.toolMember(k, a)
-		if member == "" {
-			continue
-		}
-		out.Accounts = append(out.Accounts, CodexToolAccount{ID: a.ID, Name: a.Name})
-		if g != nil && g.matches(k, a, member) {
-			out.AccountID, out.Tools, out.Stale = a.ID, g.Tools, false
-		}
+	repo := s.codexToolRepo()
+	grants, err := repo.CodexToolGrants(ctx, ids)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	out := &CodexToolSettings{Available: availableCodexTools(), Recent: []CodexToolCall{}}
+	for _, a := range accounts {
+		member := s.eligibleToolMember(a)
+		g, configured := grants[a.ID]
+		row := CodexToolAccount{ID: a.ID, Name: a.Name, Eligible: member != "", Configured: configured,
+			Stale: configured && len(g.Tools) > 0 && member != g.MemberHash, Tools: []string{}}
+		if row.Eligible {
+			if !configured {
+				row.Tools = out.Available // preselection, not an authorization
+			} else if !row.Stale {
+				row.Tools = append(row.Tools, g.Tools...)
+			}
+		}
+		out.Accounts = append(out.Accounts, row)
+	}
+	if len(ids) == 1 {
+		out.Recent, err = repo.RecentCodexToolCalls(ctx, ids[0])
+	}
+	return out, err
 }
 
 func (g CodexToolGrant) matches(k *APIKey, a *Account, member string) bool {
@@ -133,16 +188,8 @@ func (g CodexToolGrant) matches(k *APIKey, a *Account, member string) bool {
 		g.GroupID == *k.GroupID && a.ID == g.AccountID && g.Revision != "" && len(g.Tools) > 0
 }
 
-func (s *OpenAIGatewayService) SetCodexToolGrant(ctx context.Context, k *APIKey, accountID int64, names []string) error {
-	repo := s.codexToolRepo()
-	if repo == nil || k == nil || k.ID <= 0 {
-		return ErrCodexToolUnavailable
-	}
-	if len(names) == 0 && accountID == 0 {
-		// Revocation must still work after key/group/account deactivation.
-		return repo.SetCodexToolGrant(ctx, CodexToolGrant{KeyID: k.ID})
-	}
-	if !validToolKey(k) || accountID <= 0 || len(names) == 0 || len(names) > len(codexToolPolicies) {
+func (s *OpenAIGatewayService) SetCodexToolGrants(ctx context.Context, ids []int64, names []string) error {
+	if names == nil || len(names) > len(codexToolPolicies) {
 		return ErrCodexToolDenied
 	}
 	for _, name := range names {
@@ -150,20 +197,23 @@ func (s *OpenAIGatewayService) SetCodexToolGrant(ctx context.Context, k *APIKey,
 			return ErrCodexToolDenied
 		}
 	}
-	a, err := s.accountRepo.GetByID(ctx, accountID)
+	accounts, err := s.codexToolAccounts(ctx, ids)
 	if err != nil {
-		return ErrCodexToolDenied
-	}
-	member := s.toolMember(k, a)
-	if member == "" {
-		return ErrCodexToolDenied
+		return err
 	}
 	names = slices.Clone(names)
 	slices.Sort(names)
-	return repo.SetCodexToolGrant(ctx, CodexToolGrant{
-		KeyID: k.ID, UserID: k.UserID, GroupID: *k.GroupID, AccountID: a.ID,
-		MemberHash: member, Revision: uuid.NewString(), Tools: slices.Compact(names),
-	})
+	names = slices.Compact(names)
+	grants := make([]CodexToolGrant, 0, len(accounts))
+	for _, a := range accounts {
+		member := s.eligibleToolMember(a)
+		// An explicit empty selection always revokes, including inactive rows.
+		if member == "" && len(names) > 0 {
+			return ErrCodexToolDenied
+		}
+		grants = append(grants, CodexToolGrant{AccountID: a.ID, MemberHash: member, Revision: uuid.NewString(), Tools: names})
+	}
+	return s.codexToolRepo().SetCodexToolGrants(ctx, grants)
 }
 
 // CodexTools is request-scoped, never shared between MCP sessions or keys.
@@ -173,28 +223,7 @@ type CodexTools struct {
 	grant   CodexToolGrant
 	key     *APIKey
 	account *Account
-}
-
-func (s *OpenAIGatewayService) AuthorizeCodexTools(ctx context.Context, k *APIKey) (*CodexTools, error) {
-	repo := s.codexToolRepo()
-	if !validToolKey(k) || repo == nil {
-		return nil, ErrCodexToolDenied
-	}
-	g, err := repo.CodexToolGrant(ctx, k.ID)
-	if err != nil {
-		return nil, ErrCodexToolUnavailable
-	}
-	if g == nil || g.UserID != k.UserID || g.GroupID != *k.GroupID {
-		return nil, ErrCodexToolDenied
-	}
-	a, err := s.accountRepo.GetByID(ctx, g.AccountID)
-	if err != nil || a == nil || !g.matches(k, a, s.toolMember(k, a)) {
-		return nil, ErrCodexToolDenied
-	}
-	if !a.IsSchedulable() {
-		return nil, ErrCodexToolUnavailable
-	}
-	return &CodexTools{gateway: s, repo: repo, grant: *g, key: k, account: a}, nil
+	turn    CodexToolTurn
 }
 
 func (t *CodexTools) remote(ctx context.Context) (openaivideo.Remote, error) {

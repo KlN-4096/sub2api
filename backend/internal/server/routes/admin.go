@@ -109,7 +109,8 @@ func RegisterAdminRoutes(
 		registerPluginRoutes(admin, h, stepUpAuth)
 
 		// API Key 管理
-		registerAdminAPIKeyRoutes(admin, h, stepUpAuth)
+		registerAdminAPIKeyRoutes(admin, h)
+		registerCodexToolRoutes(admin, h, stepUpAuth)
 
 		// 定时测试计划
 		registerScheduledTestRoutes(admin, h)
@@ -184,15 +185,21 @@ func registerContentModerationRoutes(admin *gin.RouterGroup, h *handler.Handlers
 	}
 }
 
-func registerAdminAPIKeyRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
+func registerAdminAPIKeyRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	apiKeys := admin.Group("/api-keys")
 	{
 		apiKeys.PUT("/:id", h.Admin.APIKey.UpdateGroup)
-		if h.OpenAIGateway != nil {
-			apiKeys.GET("/:id/codex-tools", h.OpenAIGateway.AdminCodexTools)
-			apiKeys.PUT("/:id/codex-tools", gin.HandlerFunc(stepUpAuth), h.OpenAIGateway.AdminCodexTools)
-		}
 	}
+}
+
+func registerCodexToolRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
+	if h.OpenAIGateway == nil {
+		return
+	}
+	admin.POST("/accounts/codex-tools/preview", h.OpenAIGateway.AdminCodexTools)
+	admin.PUT("/accounts/codex-tools", gin.HandlerFunc(stepUpAuth), h.OpenAIGateway.AdminCodexTools)
+	admin.GET("/groups/:id/codex-tools", h.OpenAIGateway.AdminCodexToolRoute)
+	admin.PUT("/groups/:id/codex-tools", gin.HandlerFunc(stepUpAuth), h.OpenAIGateway.AdminCodexToolRoute)
 }
 
 func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {

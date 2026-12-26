@@ -44,11 +44,6 @@
             </div>
             <div class="flex items-center gap-1"><span>{{ t('admin.users.columns.created') }}: {{ formatDateTime(key.created_at) }}</span></div>
           </div>
-          <CodexToolGrant
-            v-if="key.group?.platform === 'openai'"
-            :key="`${key.id}:${key.group_id}`"
-            :api-key-id="key.id"
-          />
         </div>
       </div>
     </div>
@@ -120,7 +115,6 @@ import type { AdminUser, AdminGroup, ApiKey } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import GroupBadge from '@/components/common/GroupBadge.vue'
 import GroupOptionItem from '@/components/common/GroupOptionItem.vue'
-import CodexToolGrant from './CodexToolGrant.vue'
 
 const props = defineProps<{ show: boolean; user: AdminUser | null }>()
 const emit = defineEmits(['close'])
