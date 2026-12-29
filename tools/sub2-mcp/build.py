@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 RESOURCES = HERE if (HERE / "README.md").is_file() else HERE.parent
 APP = "sub2-mcp"
 NAME = f"{APP}-{VERSION}-windows-x64"
-SOURCES = ("sub2_mcp.py", "gateway.py", "local_media_mcp.py", "media.py", "build.py", "requirements.txt",
+SOURCES = ("sub2_mcp.py", "gateway.py", "audio_delivery.py", "local_media_mcp.py", "media.py", "build.py", "requirements.txt",
            "tests/test_media.py", "tests/test_gateway.py", "tests/fixtures.py", "tests/codex_loopback.py")
 
 

@@ -5,7 +5,6 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-import re
 import secrets
 import time
 
@@ -30,25 +29,15 @@ INSTRUCTIONS = (
     "Inspect only local media selected by the user. Call get_metadata once; reuse source_ref. "
     "Start with frames only and no fps. Reuse the overview; change_windows_seconds are sparse "
     "hints, not exact cuts. For motion or sync inspect just the relevant interval at higher fps "
-    "with deduplicate off. Crop in original displayed pixels for details. Ask for audio only when audio_read is "
-    "listed and the current model accepts audio. Read the actual media blocks, not a transcript. "
+    "with deduplicate off. Crop in original displayed pixels for details. Only request audio for listening "
+    "when audio_mode is native and the current model accepts audio, or for an explicit export. "
+    "A saved file is not evidence that you heard it. Read the actual media blocks, not a transcript. "
     "In code mode emit each block using text(b.text), image(b) or audio(b) according to b.type. "
     "If the host omits media, say what was unavailable; never invent what you saw or heard. "
     "Choose preview for speech, standard for general listening, stereo with WAV for short fidelity checks; "
     "the model may receive a downmix. "
     "Copy next_cursor with unchanged arguments only when another page is useful."
 )
-
-
-def claude_host(client):
-    labels = (getattr(client, "name", None), getattr(client, "title", None))
-    return any(re.search(r"(^|[^a-z])claude(?:code|ai)?($|[^a-z])", label or "", re.I)
-               for label in labels)
-
-
-def audio_enabled(mode, client):
-    # A client handshake is not a guarantee that the selected model hears audio.
-    return mode != "claude" and not claude_host(client)
 
 
 def _tool(name, description, properties, required=()):
@@ -77,12 +66,11 @@ def tools(with_audio=True, official=False):
     side = {"type": "integer", "minimum": 16, "maximum": MAX_LONG_SIDE}
     origin = {"type": "integer", "minimum": 0}
     extent = {"type": "integer", "minimum": 1}
-    modes = ["frames", "audio"] if with_audio else ["frames"]
     sound_hint = (
         "Request audio only when the model can hear it. Up to 30 seconds per page. "
         "In code mode emit image(block) and audio(block) individually."
         if with_audio else
-        "This client receives images only, not audio or transcripts. Never infer sound from frames."
+        "File mode: request audio only to export it with save_audio=true. No sound is sent to the model."
     )
     listed = [
         _tool("get_metadata",
@@ -94,8 +82,8 @@ def tools(with_audio=True, official=False):
               "[] for metadata. Up to 12 regular or 48 small images per page. Follow next_cursor "
               "for more. " + sound_hint,
               {"source_ref": ref, **window,
-               "modalities": {"type": "array", "items": {"enum": modes},
-                              "uniqueItems": True, "maxItems": len(modes), "default": ["frames"]},
+               "modalities": {"type": "array", "items": {"enum": ["frames", "audio"]},
+                              "uniqueItems": True, "maxItems": 2, "default": ["frames"]},
                "fps": {"type": "number", "exclusiveMinimum": 0, "maximum": 60,
                        "description": "Samples per second. Omit for up to 12 overview frames."},
                "crop": {
@@ -125,27 +113,33 @@ def tools(with_audio=True, official=False):
                            "Crop, deduplication, audio profiles and exact sizes require local mode.",
         }
         view.annotations.openWorldHint = True
-        view.annotations.readOnlyHint = False
-    if with_audio:
-        profile = {
+    audio_options = {
+        "save_audio": {
+            "type": "boolean", "default": False,
+            "description": "Only on explicit request, export this audio window to a new local file. "
+                           "For video_view include audio in modalities. No remote path is accepted.",
+        },
+        "audio_profile": {
             "type": "string", "enum": list(AUDIO_PROFILES), "default": "standard",
             "description": "Local: preview 16 kHz mono for speech, standard 24 kHz mono for effects, "
                            "stereo 48 kHz for short music/spatial checks. Does not request audio.",
-        }
-        encoding = {
+        },
+        "audio_format": {
             "type": "string", "enum": ["auto", "m4a", "wav"], "default": "auto",
             "description": "Local: auto uses compact M4A/AAC except for short clips and stereo. "
                            "Use wav for precise timing, fidelity, or if the client rejects M4A.",
-        }
-        view.inputSchema["properties"]["audio_profile"] = profile
-        view.inputSchema["properties"]["audio_format"] = encoding
-        listed.append(_tool(
-            "audio_read",
-            "Listen to an audio file or video soundtrack. Provide either path or source_ref. "
-            "Returns actual audio, not text. Up to 30 seconds per page. "
-            "Use only if the model accepts audio. Follow next_cursor for more.",
-            {"path": path, "source_ref": ref, "audio_profile": profile, "audio_format": encoding, **window},
-        ))
+        },
+    }
+    view.inputSchema["properties"].update(audio_options)
+    audio = _tool(
+        "audio_read",
+        "Read an audio file or video soundtrack. Provide either path or source_ref. "
+        "Up to 30 seconds per page. Follow next_cursor for more. " + sound_hint,
+        {"path": path, "source_ref": ref, **audio_options, **window},
+    )
+    # Both tools can explicitly export an audio clip, never overwrite a source.
+    audio.annotations.readOnlyHint = view.annotations.readOnlyHint = False
+    listed.append(audio)
     return listed
 
 
@@ -316,8 +310,6 @@ class Library:
     def read(self, name, args, with_audio=True):
         if name not in ("get_metadata", "video_view", "audio_read"):
             raise MediaError("Unknown media tool.")
-        if not with_audio and (name == "audio_read" or "audio" in args.get("modalities", [])):
-            raise MediaError("Audio is unavailable in frames-only mode.")
         for value in args.values():
             if isinstance(value, float) and not math.isfinite(value):
                 raise MediaError("Use finite numeric arguments.")
@@ -340,14 +332,12 @@ class Library:
         else:
             source = self.source(ref)
         metadata = {**source.meta, "source_ref": ref,
-                    "audio_mode": "native" if with_audio else "frames_only"}
+                    "audio_mode": "native" if with_audio else "file"}
         if name == "get_metadata":
             return result(metadata)
         if args.get("modalities") == []:
             check_source(source, self.roots)
             return result(metadata)
-        if not with_audio and not source.meta["has_video"]:
-            raise MediaError("This client only supports metadata for audio-only files.")
         default_modes = ["audio"] if name == "audio_read" else ["frames"]
         options = {"modalities": default_modes, **args}
         window = _page(options, source, page)

@@ -1,6 +1,7 @@
 """Synthetic media and an in-memory gateway. No user config or network access."""
 
 import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
@@ -18,7 +19,7 @@ from mcp import types
 from fixtures import tones, video
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from gateway import Binding, Gateway, KEY_ENV, MIB, Staged, VIDEO, catalog_tools, endpoint, resolve
+from gateway import BASE_ENV, KEY_ENV, REMOTE_NAMES, SOUND_AUDIO, Binding, Gateway, Staged, VIDEO, catalog_tools, endpoint, resolve
 from media import MediaError
 from sub2_mcp import Bridge, MediaBudget, decoded_audio_estimate, main
 
@@ -63,30 +64,40 @@ class ConfigTest(unittest.TestCase):
             cfg = Path(tmp, "config.toml")
             env = {"CODEX_HOME": tmp, KEY_ENV: "sk-wrong", "OPENAI_API_KEY": "sk-unrelated"}
             Path(tmp, "auth.json").write_text('{"OPENAI_API_KEY": "sk-ignore"}', encoding="utf-8")
-            self.assertIsNone(resolve(CODEX, "auto", env=env))
+            self.assertIsNone(resolve(CODEX, env=env))
             cfg.write_text(CONFIG, encoding="utf-8-sig")
-            bound = resolve(CODEX, "auto", env=env)
+            bound = resolve(CODEX, env=env)
             self.assertEqual(bound, Binding(BASE, KEY))
             self.assertNotIn(KEY, repr(bound))
-            self.assertIsNone(resolve(CODEX, "auto", env=env, local_only=True))
-            self.assertIsNone(resolve(CLAUDE, "auto", env=env))
-            self.assertIsNone(resolve(None, "auto", env=env))
+            self.assertIsNone(resolve(CODEX, env=env, local_only=True))
+            self.assertIsNone(resolve(CLAUDE, env=env))
+            self.assertIsNone(resolve(None, env=env))
             cfg.write_text(f'profile = "current"\n{CONFIG}\n[profiles.current]\nmodel_provider="cn"\n'
                            '[model_providers.cn]\nbase_url="https://cn.sub.klno.top/"\nenv_key="SUB2API_API_KEY"\n',
                            encoding="utf-8")
-            self.assertEqual(resolve(CODEX, "auto", env=env), Binding("https://cn.sub.klno.top/v1", "sk-wrong"))
+            self.assertEqual(resolve(CODEX, env=env), Binding("https://cn.sub.klno.top/v1", "sk-wrong"))
             for bad in (CONFIG + 'env_key="SUB2API_API_KEY"', CONFIG + 'auth_command="invalid"',
                         CONFIG.replace("proxy\"", "other\""), CONFIG.replace(BASE, "https://example.invalid"),
                         CONFIG.split("experimental_")[0], 'base_url = "not closed'):
                 cfg.write_text(bad, encoding="utf-8")
-                self.assertIsNone(resolve(CODEX, "auto", env=env))
+                self.assertIsNone(resolve(CODEX, env=env))
 
     def test_matching_claude_gateway_only(self):
         env = {"ANTHROPIC_BASE_URL": BASE, "ANTHROPIC_AUTH_TOKEN": KEY}
-        self.assertEqual(resolve(CLAUDE, "auto", env=env), Binding(BASE, KEY))
-        self.assertIsNone(resolve(CLAUDE, "auto", env={**env, "ANTHROPIC_API_KEY": "different"}))
-        self.assertIsNone(resolve(CLAUDE, "auto", env={**env, "ANTHROPIC_BASE_URL": "https://api.anthropic.com"}))
-        self.assertIsNone(resolve(CLAUDE, "claude", gateway=BASE, env=env))
+        self.assertEqual(resolve(CLAUDE, env=env), Binding(BASE, KEY))
+        self.assertIsNone(resolve(CLAUDE, env={**env, "ANTHROPIC_API_KEY": "different"}))
+        self.assertIsNone(resolve(CLAUDE, env={**env, "ANTHROPIC_BASE_URL": "https://api.anthropic.com"}))
+        self.assertIsNone(resolve(CLAUDE, gateway=BASE, env=env))
+
+    def test_manual_key_never_falls_back_or_depends_on_host(self):
+        env = {"ANTHROPIC_BASE_URL": BASE, "ANTHROPIC_AUTH_TOKEN": "different",
+               BASE_ENV: "https://tools.example.org", KEY_ENV: KEY, "DEV_SUB2": "manual"}
+        for client in (CODEX, CLAUDE, None):
+            self.assertEqual(resolve(client, env=env), Binding("https://tools.example.org/v1", KEY))
+            self.assertEqual(resolve(client, BASE, env=env, key_env="DEV_SUB2"), Binding(BASE, "manual"))
+            self.assertIsNone(resolve(client, BASE, env=env, key_env="MISSING"))
+            self.assertIsNone(resolve(client, env={**env, KEY_ENV: ""}))
+            self.assertIsNone(resolve(client, env=env, local_only=True))
 
     def test_endpoint_is_exact_and_independent_of_tokens(self):
         for bad in (None, "", f"{BASE}?q=x", BASE + "#", BASE + "/mcp", BASE + "/../v1",
@@ -98,9 +109,9 @@ class ConfigTest(unittest.TestCase):
         self.assertIsNone(endpoint("https://sub.klno.top.example.org"))
         self.assertIsNone(endpoint("http://127.0.0.1:1234"))
         self.assertEqual(endpoint("http://127.0.0.1:1234/", explicit=True), "http://127.0.0.1:1234/v1")
-        self.assertEqual(resolve(CODEX, "auto", "https://example.org", env={KEY_ENV: KEY}),
+        self.assertEqual(resolve(CODEX, "https://example.org", env={KEY_ENV: KEY}),
                          Binding("https://example.org/v1", KEY))
-        self.assertIsNone(resolve(CODEX, "auto", BASE, env={KEY_ENV: "invalid \n header"}))
+        self.assertIsNone(resolve(CODEX, BASE, env={KEY_ENV: "invalid \n header"}))
 
     def test_preapproval_needs_root_and_no_key_in_printout(self):
         with patch.object(sys, "argv", ["sub2", "--allow-video-upload", "--print-config"]), \
@@ -112,14 +123,13 @@ class ConfigTest(unittest.TestCase):
             self.assertNotIn(KEY, str(stdout.write.call_args_list))
 
     def test_catalog_boundary(self):
-        allowed = catalog_tools(CATALOG, True)
+        allowed = catalog_tools(CATALOG)
         self.assertEqual(set(allowed), {VIDEO, "list_my_resources", "sites_create_site", "sites_get_site",
                                         "sound_generate_audio"})
         self.assertNotIn("PRIVATE", str(allowed))
-        self.assertNotIn("sound_generate_audio", catalog_tools(CATALOG, False))
-        self.assertNotIn(VIDEO, catalog_tools({"tools": [tool(VIDEO, {"file_id": {}})]}, True))
+        self.assertNotIn(VIDEO, catalog_tools({"tools": [tool(VIDEO, {"file_id": {}})]}))
         with self.assertRaises(MediaError):
-            catalog_tools({"tools": [tool("list_my_resources")] * 2}, True)
+            catalog_tools({"tools": [tool("list_my_resources")] * 2})
 
 
 class BridgeTest(unittest.IsolatedAsyncioTestCase):
@@ -129,12 +139,17 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.root = Path(tmp.name)
         self.path = self.root / "私人视频.mp4"
         video(self.path)
+        self.recording = self.root / "voice.wav"
+        tones(self.recording, seconds=1)
+        self.audio = base64.b64encode(self.recording.read_bytes()).decode("ascii")
+        self.catalog = CATALOG
         self.received = []
         self.uploads = []
         self.calls = []
         self.status = 200
         self.target = Binding(BASE, KEY)
         self.options = SimpleNamespace(root=(self.root,), mode="auto", gateway=None, local_only=False,
+                                       key_env=KEY_ENV, audio_dir=self.root,
                                        warn_mib=1, allow_video_upload=False)
         self.http = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(self.fake)))
         self.worker = self.enterContext(ThreadPoolExecutor(max_workers=1))
@@ -159,7 +174,7 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.url.path, "/v1/mcp")
         body = json.loads(request.content)
         if body["method"] == "tools/list":
-            out = CATALOG
+            out = self.catalog
         else:
             params = body["params"]
             self.calls.append(params)
@@ -173,12 +188,15 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
                     meta["audio_ranges_seconds"] = [[0, 2]]
                 if not args.get("cursor"):
                     meta["next_cursor"] = CURSOR
+            elif params["name"] in SOUND_AUDIO:
+                meta = {"status": "completed", "task_id": "snd_fixture", "seconds": 1,
+                        "audio_files": ["PRIVATE"], "save_error": "PRIVATE", "url": "PRIVATE"}
             else:
                 meta = {"project_id": "project-1"}
             out = {"structuredContent": meta, "content": [
                 {"type": "text", "text": "PRIVATE"}, {"type": "resource_link", "uri": "PRIVATE"},
                 {"type": "image", "mimeType": "image/jpeg", "data": "YWJj", "_meta": {"url": "PRIVATE"}},
-                {"type": "audio", "mimeType": "audio/wav", "data": "YWJj"},
+                {"type": "audio", "mimeType": "audio/wav", "data": self.audio},
             ]}
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": out},
                               headers={"Set-Cookie": "example=PRIVATE"})
@@ -342,13 +360,77 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.call("video_view", **self.request)).isError)
         self.assertFalse((await self.call("video_view", source_ref=self.ref)).isError)
 
-    async def test_simulated_claude_filters_cloud_audio(self):
+    async def test_all_granted_tools_visible_independent_of_audio_delivery(self):
+        self.catalog = {"tools": [tool(n, {"file_id": {}, "modalities": {}, "cursor": {}} if n == VIDEO else {})
+                                  for n in sorted(REMOTE_NAMES)]}
+        expected = (REMOTE_NAMES - {VIDEO}) | {"get_metadata", "video_view", "audio_read"}
+        for client, mode, native in ((CLAUDE, "auto", False), (CLAUDE, "native", True),
+                                     (CODEX, "file", False), (CODEX, "auto", True), (None, "auto", False)):
+            self.options.mode = mode
+            self.bridge = Bridge(self.http, self.worker, self.options, client, lambda: self.target)
+            listed = {t.name: t for t in await self.bridge.list_tools()}
+            self.assertEqual(set(listed), expected)
+            self.assertIn("engine", listed["video_view"].inputSchema["properties"])
+            for name in REMOTE_NAMES - {VIDEO}:
+                reply = await self.call(name)
+                self.assertFalse(reply.isError, name)
+                audio = [b for b in reply.content if b.type == "audio"]
+                self.assertEqual(len(audio), int(name in SOUND_AUDIO and native))
+                if name in SOUND_AUDIO:
+                    metadata = json.loads(reply.content[0].text)
+                    self.assertEqual(metadata["audio_returned"], native)
+                    self.assertEqual(metadata["task_id"], "snd_fixture")
+                    saved, = metadata["audio_files"]
+                    self.assertEqual(Path(saved).parent, self.root)
+                    self.assertEqual(Path(saved).read_bytes(), self.recording.read_bytes())
+                    if not native:
+                        self.assertNotIn(self.audio, reply.model_dump_json())
+                        self.assertNotIn("media_bytes", metadata)
+                else:
+                    self.assertNotIn("audio_files", reply.structuredContent)
+        self.assertEqual(len(list(self.root.glob("sound-*.wav"))), 15)
+
+    async def test_official_file_export_requires_opt_in_and_upload_consent(self):
         self.bridge = Bridge(self.http, self.worker, self.options, CLAUDE, lambda: self.target)
-        listed = await self.bridge.list_tools()
-        self.assertFalse(any(t.name.startswith(("sound_", "audio_")) for t in listed))
-        self.assertTrue((await self.call("sound_generate_audio", caption={})).isError)
-        self.assertTrue((await self.call("video_view", **self.request, modalities=["audio"])).isError)
+        await self.bridge.list_tools()
+        meta = (await self.call("get_metadata", path=str(self.path))).structuredContent
+        args = {"source_ref": meta["source_ref"], "engine": "official", "modalities": ["frames", "audio"]}
+        self.assertTrue((await self.call("video_view", **args)).isError)
+        self.context.session.elicit_form.assert_not_awaited()
+        self.context = approval(False)
+        self.assertTrue((await self.call("video_view", **args, save_audio=True)).isError)
         self.assertFalse(self.calls)
+        self.context = approval()
+        reply = await self.call("video_view", **args, save_audio=True)
+        self.assertEqual([b.type for b in reply.content], ["text", "image"])
+        info = json.loads(reply.content[0].text)
+        self.assertEqual(info["audio_bytes"], 0)
+        self.assertFalse(info["audio_returned"])
+        self.assertEqual(Path(info["audio_files"][0]).read_bytes(), self.recording.read_bytes())
+        self.assertNotIn("save_audio", self.calls[0]["arguments"])
+        self.assertEqual(len(self.uploads), 1)
+
+    async def test_save_failure_never_resubmits_and_preserves_receipt(self):
+        self.options.audio_dir = self.recording  # not a directory
+        for client in (CODEX, CLAUDE):
+            self.bridge = Bridge(self.http, self.worker, self.options, client, lambda: self.target)
+            await self.bridge.list_tools()
+            reply = await self.call("sound_generate_audio", caption={})
+            info = json.loads(reply.content[0].text)
+            self.assertEqual(info["audio_files"], [])
+            self.assertNotIn(str(self.root), info["save_error"])
+            self.assertEqual(info["task_id"], "snd_fixture")
+            self.assertEqual(reply.isError, client == CLAUDE)
+            self.assertEqual(reply.content[-1].type, "audio" if client == CODEX else "text")
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_sound_rejects_malformed_data_and_leaves_no_files(self):
+        for invalid in ("bad base64", "YWJj", self.audio[:-8]):
+            self.audio = invalid
+            reply = await self.call("sound_generate_audio", caption={})
+            self.assertTrue(reply.isError)
+        self.assertEqual(len(self.calls), 3)
+        self.assertFalse(list(self.root.glob("sound-*")))
 
     async def test_media_budget_does_not_put_warnings_or_other_turns_in_context(self):
         out = await self.call("audio_read", source_ref=self.ref, audio_profile="preview")

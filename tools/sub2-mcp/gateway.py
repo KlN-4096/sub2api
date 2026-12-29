@@ -14,19 +14,19 @@ from urllib.parse import urlsplit
 import httpx
 from mcp import types
 
-from local_media_mcp import claude_host
 from media import MediaError
 
 KEY_ENV = "SUB2API_API_KEY"
+BASE_ENV = "SUB2API_BASE_URL"
 TRUSTED = {"https://sub.klno.top", "https://cn.sub.klno.top"}
 VIDEO = "video_understanding_video_view"
+SOUND_AUDIO = frozenset({"sound_generate_audio", "sound_get_audio_result", "sound_extend_audio"})
 REMOTE_NAMES = frozenset({
     VIDEO, "list_my_resources",
     "chatgpt_space_create_space", "chatgpt_space_get_space", "chatgpt_space_create_page",
     "chatgpt_space_read_page", "chatgpt_space_patch_page",
     "sites_check_slug_availability", "sites_create_site", "sites_get_site", "sites_update_site_metadata",
-    "sound_generate_audio", "sound_get_audio_result", "sound_create_voice", "sound_get_voice",
-    "sound_extend_audio",
+    *SOUND_AUDIO, "sound_create_voice", "sound_get_voice",
 })
 MIB = 1024 * 1024
 MAX_RESULT = 20 * MIB
@@ -118,18 +118,26 @@ def codex_binding(env):
         return None
 
 
-def resolve(client, mode, gateway=None, local_only=False, env=None):
+def codex_host(client):
+    return bool(re.search(r"(^|[^a-z])codex([^a-z]|$)", getattr(client, "name", ""), re.I))
+
+
+def resolve(client, gateway=None, local_only=False, env=None, key_env=KEY_ENV):
+    """Credential discovery is independent of how the client renders media."""
     if local_only:
         return None
     env = os.environ if env is None else env
-    explicit = gateway or env.get("SUB2API_BASE_URL")
+    explicit = gateway or env.get(BASE_ENV)
     if explicit:
-        return binding(endpoint(explicit, explicit=True), env.get(KEY_ENV))
-    if mode == "claude" or claude_host(client):
+        return binding(endpoint(explicit, explicit=True), env.get(key_env))
+    if key_env != KEY_ENV:
+        return None  # never pair a manually selected key with a guessed URL
+    labels = (getattr(client, "name", None), getattr(client, "title", None))
+    if any(re.search(r"(^|[^a-z])claude(?:code|ai)?($|[^a-z])", label or "", re.I) for label in labels):
         base = endpoint(env.get("ANTHROPIC_BASE_URL"))
         keys = {env[k] for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY") if env.get(k)}
         return binding(base, keys.pop()) if len(keys) == 1 else None
-    if re.search(r"(^|[^a-z])codex([^a-z]|$)", getattr(client, "name", ""), re.I):
+    if codex_host(client):
         return codex_binding(env)
     return None
 
@@ -143,7 +151,7 @@ def safe_schema(value):
     return True
 
 
-def catalog_tools(response, with_audio):
+def catalog_tools(response):
     entries = response.get("tools")
     if not isinstance(entries, list) or response.get("nextCursor"):
         raise MediaError(INVALID)
@@ -151,7 +159,7 @@ def catalog_tools(response, with_audio):
     for item in entries:
         if not isinstance(item, dict) or not isinstance(name := item.get("name"), str):
             raise MediaError(INVALID)
-        if name not in REMOTE_NAMES or (not with_audio and name.startswith("sound_")):
+        if name not in REMOTE_NAMES:
             continue
         if name in allowed:
             raise MediaError(INVALID)
@@ -272,6 +280,13 @@ class Gateway:
         meta = reply.get("structuredContent")
         if not isinstance(meta, dict):
             raise MediaError(INVALID)
+        if name in SOUND_AUDIO:
+            # Server receipt fields only. In particular, the gateway cannot
+            # name a local file, inject a download URL or fake a save result.
+            meta = {k:meta[k] for k in (
+                "task_id", "status", "seconds", "part", "next_part", "retry_after_seconds",
+                "audio_start_seconds", "audio_end_seconds", "retrievable",
+            ) if k in meta and isinstance(meta[k], (str, int, float, bool))}
         media = []
         for part in reply.get("content", []):
             kind, mime = part.get("type"), part.get("mimeType")
@@ -281,6 +296,6 @@ class Gateway:
                     and mime in ("image/jpeg", "image/png", "image/webp")):
                 media.append(types.ImageContent(type=kind, mimeType=mime, data=part["data"]))
             elif (kind == "audio" and mime in ("audio/wav", "audio/mp4", "audio/mpeg")
-                  and (name.startswith("sound_") or (name == VIDEO and "audio" in args["modalities"]))):
+                  and (name in SOUND_AUDIO or (name == VIDEO and "audio" in args["modalities"]))):
                 media.append(types.AudioContent(type=kind, mimeType=mime, data=part["data"]))
         return meta, media

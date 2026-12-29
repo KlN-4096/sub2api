@@ -21,7 +21,8 @@ from fixtures import mp3, ntsc_video, tones, video
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from local_media_mcp import Library, audio_enabled, tools
+from audio_delivery import AUDIO_CAPABILITY, native_audio
+from local_media_mcp import Library, tools
 from media import MediaError, SAMPLE_RATE, repeated, select_overview
 
 
@@ -408,25 +409,49 @@ class MediaTests(unittest.TestCase):
 
 
 class StdioTest(unittest.IsolatedAsyncioTestCase):
-    async def test_reject_conflicting_config(self):
+    async def test_native_config_and_simulated_native_host(self):
         exe = os.environ.get("MEDIA_TEST_EXE")
         run = [exe] if exe else [sys.executable, str(ROOT / "sub2_mcp.py")]
-        proc = await asyncio.create_subprocess_exec(*run, "--print-config", "claude", "--mode", "native",
-                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), 15)
-        self.assertEqual((proc.returncode, stdout), (2, b""))
-        self.assertIn(b"frames-only", stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["--mode", "native", "--audio-dir", tmp, "--root", tmp, "--local-only"]
+            proc = await asyncio.create_subprocess_exec(*run, "--print-config", "claude", *args,
+                                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), 25)
+            self.assertEqual((proc.returncode, stderr), (0, b""))
+            cfg = json.loads(stdout)["mcpServers"]["sub2"]
+            self.assertEqual(cfg["args"], [*run[1:], "--stdio", *args])
+            path = Path(tmp) / "source.wav"
+            tones(path)
+            params = StdioServerParameters(command=cfg["command"], args=cfg["args"], cwd=tmp)
+            hello = types.Implementation(name="claude-code", version="fixture")
+            async with (asyncio.timeout(25), stdio_client(params) as (rx, tx),
+                        ClientSession(rx, tx, client_info=hello) as session):
+                await session.initialize()
+                reply = await session.call_tool("audio_read", {"path": str(path)})
+                self.assertEqual(reply.content[-1].type, "audio")
+                self.assertFalse(list(Path(tmp).glob("clip-*")))
+                exported = await session.call_tool("audio_read", {"path": str(path), "save_audio": True})
+                saved, = info(exported)["audio_files"]
+                self.assertEqual(Path(saved).read_bytes(), base64.b64decode(exported.content[-1].data))
+                self.assertEqual(Path(saved).parent, Path(tmp))
 
     def test_host_policy(self):
-        for name in ("claude-code", "Claude Code", "ClaudeCode", "claude_code", "claude-ai"):
+        yes = types.ClientCapabilities(experimental={AUDIO_CAPABILITY: {"native": True}})
+        no = types.ClientCapabilities(extensions={AUDIO_CAPABILITY: {"native": False}})
+        for name in ("claude-code", "Claude Code", "ClaudeCode", "claude_code", "claude-ai", "fixture"):
             client = types.Implementation(name=name, version="fixture")
-            self.assertFalse(audio_enabled("auto", client))
-            self.assertFalse(audio_enabled("native", client))
+            self.assertFalse(native_audio("auto", client))
+            self.assertTrue(native_audio("native", client, no))
+            self.assertTrue(native_audio("auto", client, yes))
+            self.assertFalse(native_audio("file", client, yes))
         codex = types.Implementation(name="codex-mcp-client", version="fixture")
-        self.assertTrue(audio_enabled("auto", codex))
-        self.assertFalse(audio_enabled("claude", codex))
+        self.assertTrue(native_audio("auto", codex))
+        self.assertFalse(native_audio("auto", codex, no))
+        self.assertFalse(native_audio("file", codex))
+        self.assertFalse(native_audio("auto", None, types.ClientCapabilities(
+            experimental={AUDIO_CAPABILITY: {"native": "false"}})))
 
-    async def test_simulated_frames_only_host(self):
+    async def test_simulated_file_host(self):
         with tempfile.TemporaryDirectory(prefix="只读 视频 ") as tmp:
             mp4 = Path(tmp) / "video.mp4"
             wav = Path(tmp) / "audio.wav"
@@ -434,29 +459,30 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             tones(wav)
             exe = os.environ.get("MEDIA_TEST_EXE")
             run = [exe] if exe else [sys.executable, str(ROOT / "sub2_mcp.py")]
-            proc = await asyncio.create_subprocess_exec(*run, "--print-config", "claude", "--root",
-                                                        tmp, stdout=asyncio.subprocess.PIPE)
-            stdout, _ = await asyncio.wait_for(proc.communicate(), 15)
+            args = ["--audio-dir", tmp, "--root", tmp, "--local-only"]
+            proc = await asyncio.create_subprocess_exec(*run, "--print-config", "claude", *args,
+                                                        stdout=asyncio.subprocess.PIPE)
+            stdout, _ = await asyncio.wait_for(proc.communicate(), 25)
             cfg = json.loads(stdout)["mcpServers"]["sub2"]
             self.assertEqual(set(cfg), {"command", "args", "type"})
             self.assertEqual(cfg["type"], "stdio")
-            self.assertEqual(cfg["args"], [*run[1:], "--stdio", "--mode", "claude", "--root", tmp])
+            self.assertEqual(cfg["args"], [*run[1:], "--stdio", *args])
             self.assertEqual(Path(cfg["command"]), Path(run[0]))
-            for name, args in (("fixture", cfg["args"]),
-                               ("claude-code", [*run[1:], "--stdio", "--root", tmp])):
-                params = StdioServerParameters(command=cfg["command"], args=args, cwd=tmp)
+            for name, flags in (("fixture", ["--mode", "claude"]), ("claude-code", []),
+                                ("codex-mcp-client", ["--mode", "file"])):
+                params = StdioServerParameters(command=cfg["command"], args=[*cfg["args"], *flags], cwd=tmp)
                 hello = types.Implementation(name=name, version="fixture")
                 async with (asyncio.timeout(20), stdio_client(params) as (rx, tx),
                             ClientSession(rx, tx, client_info=hello) as session):
                     await session.initialize()
                     listed = (await session.list_tools()).tools
-                    self.assertEqual([t.name for t in listed], ["get_metadata", "video_view"])
+                    self.assertEqual([t.name for t in listed], ["get_metadata", "video_view", "audio_read"])
                     schema = listed[1].inputSchema["properties"]
-                    self.assertEqual(schema["modalities"]["items"]["enum"], ["frames"])
+                    self.assertEqual(schema["modalities"]["items"]["enum"], ["frames", "audio"])
                     self.assertNotIn("language", schema)
                     meta = (await session.call_tool("get_metadata", {"path": str(mp4)})).structuredContent
                     self.assertTrue(meta["has_audio"])
-                    self.assertEqual(meta["audio_mode"], "frames_only")
+                    self.assertEqual(meta["audio_mode"], "file")
                     ref = meta["source_ref"]
                     out = await session.call_tool("video_view", {"source_ref": ref, "fps": 2})
                     self.assertEqual([b.type for b in out.content], ["text"] + ["text", "image"] * 4)
@@ -471,7 +497,19 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(sound["has_video"])
                     rejected = await session.call_tool("video_view", {"source_ref": sound["source_ref"]})
                     self.assertTrue(rejected.isError)
-                    self.assertIn("metadata", rejected.content[0].text)
+                    self.assertIn("Audio-only", rejected.content[0].text)
+                    exported = await session.call_tool("audio_read", {"path": str(wav), "save_audio": True})
+                    self.assertEqual([b.type for b in exported.content], ["text"])
+                    self.assertFalse(exported.structuredContent["audio_returned"])
+                    saved, = exported.structuredContent["audio_files"]
+                    self.assertEqual(Path(saved).parent, Path(tmp))
+                    self.assertEqual(Path(saved).read_bytes()[:4], b"RIFF")
+                    view = await session.call_tool("video_view", {"source_ref": ref, "fps": 1, "save_audio": True,
+                                                                 "modalities": ["frames", "audio"]})
+                    self.assertEqual(len(frames(view)), 2)
+                    self.assertEqual(info(view)["audio_bytes"], 0)
+                    self.assertNotIn("audio", [b.type for b in view.content])
+                    self.assertTrue(Path(info(view)["audio_files"][0]).is_file())
 
     async def test_clean_eof(self):
         exe = os.environ.get("MEDIA_TEST_EXE")
@@ -528,7 +566,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             stdout, _ = await asyncio.wait_for(proc.communicate(), 15)
             cfg = tomllib.loads(stdout.decode("utf-8"))["mcp_servers"]["sub2"]
             self.assertTrue(cfg["enabled"])
-            self.assertEqual(cfg["env_vars"], ["SUB2API_API_KEY", "CODEX_HOME"])
+            self.assertEqual(cfg["env_vars"], ["SUB2API_API_KEY", "SUB2API_BASE_URL", "CODEX_HOME"])
             self.assertEqual(Path(cfg["command"]), Path(command))
             self.assertEqual(cfg["args"], argv)
 
