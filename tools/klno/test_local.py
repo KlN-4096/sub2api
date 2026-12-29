@@ -182,6 +182,36 @@ class ReleaseTests(unittest.TestCase):
     def test_same_release_both_hosts_image_only_on_lan(self):
         self.check_deployment_files()
 
+    def test_line_host_uses_same_ssh_config_for_transfer_and_dispatch(self):
+        config = self.out / "ssh_config.local"
+        alias = "solidvps-la"
+        stage = f"/root/release-{self.version}-{self.commit[:9]}.stage.12345678"
+        result = json.dumps(dict(self.m, host="byte", success=True))
+        with patch.object(local, "LINE_SSH_CONFIG", config), patch.object(local, "run") as run, \
+                patch.object(local.subprocess, "check_output", side_effect=[stage, "", "", result]) as ssh:
+            self.assertEqual(local.ssh_options(alias), local.SSH)
+            config.touch()
+            self.assertEqual(local.ssh_options(local.HOSTS["lan"]), local.SSH)
+            local.deploy(self.out, self.m, "e" * 64, ["byte"])
+            options = [*local.SSH, "-F", str(config)]
+            self.assertIn("StrictHostKeyChecking=yes", options)
+            for call in ssh.call_args_list:
+                self.assertEqual(call.args[0][:-1], ["ssh", *options, alias])
+            run.assert_called_once()
+            self.assertEqual(list(run.call_args.args[:1 + len(options)]), ["scp", *options])
+            self.assertEqual(run.call_args.args[-1], alias + ":" + stage + "/")
+
+    def test_only_systemd_host_can_lack_docker(self):
+        with patch.object(deploy.shutil, "which", return_value=None) as which, \
+                patch.object(deploy, "run", side_effect=RuntimeError("docker failed")) as run:
+            self.assertIsNone(deploy.containers("byte"))
+            run.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "docker failed"):
+                deploy.containers("lan")
+            which.return_value = "/usr/bin/docker"
+            with self.assertRaisesRegex(RuntimeError, "docker failed"):
+                deploy.containers("byte")
+
     def check_deployment_files(self):
         stage = f"/root/release-{self.version}-{self.commit[:9]}.stage.12345678"
         responses = []

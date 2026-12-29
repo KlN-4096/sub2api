@@ -105,7 +105,9 @@ def activate(host, port, path, saved, before, pending, binary_sha, old_id=None, 
         raise
 
 
-def containers():
+def containers(host):
+    if host == "byte" and shutil.which("docker") is None:
+        return None
     ids = run(["docker", "ps", "-aq", "--no-trunc"]).splitlines()
     result = {}
     if ids:
@@ -243,7 +245,7 @@ def rollout(host, work, manifest, old_sha):
 
     before_migrations = migrations(host)
     pending = pending_migrations(before_migrations, manifest)
-    before_containers, before_units = containers(), units(host)
+    before_containers, before_units = containers(host), units(host)
     config_sha = sha(config)
     baseline = {"migrations": before_migrations, "containers": before_containers, "units": before_units,
                 "config_sha256": config_sha, "old_binary_sha256": old_sha}
@@ -283,7 +285,7 @@ def rollout(host, work, manifest, old_sha):
     after_migrations = migrations(host)
     assert after_migrations == {**before_migrations, **pending}, "unexpected migration inventory"
     assert sha(config) == config_sha, "application config changed"
-    assert containers() == before_containers, "unrelated container identity changed"
+    assert containers(host) == before_containers, "unrelated container identity changed"
     assert units(host) == before_units, "unrelated service invocation changed"
     if host == "lan":
         current = json.loads(run(["docker", "inspect", "sub2api"]))[0]

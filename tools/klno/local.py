@@ -20,8 +20,9 @@ from deploy import sha
 ROOT = Path(__file__).resolve().parents[2]
 REPO = "KlN-4096/sub2api"
 BRANCH = "refs/heads/klno"
-HOSTS = {"lan": "31.108", "byte": "bytevirt"}
+HOSTS = {"lan": "31.108", "byte": "solidvps-la"}
 SSH = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes"]
+LINE_SSH_CONFIG = Path(__file__).with_name("ssh_config.local")
 MCP_ARCHIVE = re.compile(r"sub2-mcp-\d+\.\d+\.\d+-windows-x64\.zip")
 
 
@@ -289,8 +290,14 @@ def verify_release(api, out, m, notes=None):
     print("Verified:", release["html_url"], flush=True)
 
 
+def ssh_options(alias):
+    if alias == HOSTS["byte"] and LINE_SSH_CONFIG.is_file():
+        return [*SSH, "-F", str(LINE_SSH_CONFIG)]
+    return SSH
+
+
 def ssh(alias, command):
-    return subprocess.check_output(["ssh", *SSH, alias, command], cwd=ROOT, encoding="utf-8", timeout=60).strip()
+    return subprocess.check_output(["ssh", *ssh_options(alias), alias, command], cwd=ROOT, encoding="utf-8", timeout=60).strip()
 
 
 def deploy(out, m, old_sha, targets):
@@ -309,7 +316,7 @@ def deploy(out, m, old_sha, targets):
                     f"mktemp -d {work}.stage.XXXXXXXX; fi")
         if stage != "resume":
             require(re.fullmatch(re.escape(work) + r"\.stage\.[a-zA-Z0-9]{8}", stage), "invalid stage path")
-            run("scp", *SSH, *(str(out / name) for name in files), alias + ":" + stage + "/", timeout=1800)
+            run("scp", *ssh_options(alias), *(str(out / name) for name in files), alias + ":" + stage + "/", timeout=1800)
             ssh(alias, f"mv -Tn {stage} {work} && test ! -d {stage}")
         verify = f"printf '%s  %s\\n' {m['deploy_sha256']} deploy.py {manifest_sha} manifest.json | sha256sum -c -"
         ssh(alias, f"cd {work} && {verify} && if test ! -f {host}.started; then "
