@@ -136,9 +136,7 @@ func TestOpenAIFirstOutputSwitchLimitDefaultSwitchesOnce(t *testing.T) {
 	h.Responses(c)
 
 	require.Equal(t, []int64{1, 2}, upstream.callIDs(), "zero-value config must keep the default one-switch budget")
-	require.Equal(t, http.StatusBadGateway, rec.Code)
-	require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
-	require.Equal(t, "Upstream service temporarily unavailable", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
+	requireFirstOutputDeadline(t, rec)
 }
 
 func TestOpenAIFirstOutputSwitchLimitTwoSwitchesRecoversOnThirdAccount(t *testing.T) {
@@ -163,7 +161,13 @@ func TestOpenAIFirstOutputSwitchLimitTwoSwitchesExhaustsAfterThirdTimeout(t *tes
 	h.Responses(c)
 
 	require.Equal(t, []int64{1, 2, 3}, upstream.callIDs(), "two switches allow at most three attempts")
-	require.Equal(t, http.StatusBadGateway, rec.Code)
+	requireFirstOutputDeadline(t, rec)
+}
+
+func requireFirstOutputDeadline(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	require.Equal(t, http.StatusGatewayTimeout, rec.Code)
 	require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
-	require.Equal(t, "Upstream service temporarily unavailable", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
+	require.Equal(t, "first_output_timeout", gjson.GetBytes(rec.Body.Bytes(), "error.code").String())
+	require.Equal(t, "Upstream produced no output before the deadline", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
 }

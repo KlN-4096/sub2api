@@ -25,6 +25,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// OpenAI group selection reads candidates for gateway pool preferences and scheduling.
+const openAIGroupRepoReadsPerSelection = 2
+
 type grokCredentialHandlerRepo struct {
 	service.AccountRepository
 	mu             sync.Mutex

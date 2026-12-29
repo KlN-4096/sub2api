@@ -502,5 +502,6 @@ func TestResponsesRequestFilteredSelectionBound(t *testing.T) {
 	_, ids, _ := upstream.snapshot()
 	require.Equal(t, []int64{1}, ids)
 	require.Equal(t, 400, rec.Code)
-	require.LessOrEqual(t, repo.selectorCalls(), 2+maxProfitVetoAttempts)
+	// One exclusion scan, one initial selection, then at most the veto budget.
+	require.LessOrEqual(t, repo.selectorCalls(), 1+(1+maxProfitVetoAttempts)*openAIGroupRepoReadsPerSelection)
 }
